@@ -779,9 +779,9 @@ Lane uniqueness under separation & Conditional theorem &
 Appendix~\ref{app:identifiability}; the collision rate of
 Section~\ref{sec:identity} measures the distance to the precondition \\
 \addlinespace[2pt]
-Generative delta as the verification rule & Measured, early & The product
-protocol and the internal control head-to-head of
-Section~\ref{sec:identity} \\
+Generative delta as the verification rule & Measured, early & VoxCeleb1-O
+zero-shot rows, the product protocol, and the internal control head-to-head
+of Section~\ref{sec:identity} \\
 \addlinespace[2pt]
 Cosine cannot serve as the decision rule on this space & Measured &
 Impostor best-match cosine median 0.976 with false-accept rate 1.0 on a
@@ -817,6 +817,8 @@ conversation probe); the measured alternative readout, priming the speech
 loop from accumulated voice-prompt snapshots, does not latch the generated
 voice to the caller (Section~\ref{sec:voiceprompt}). The measured numbers
 to date are early: reconstruction EER 0.165 on the in-run probe family, a
+zero-shot VoxCeleb1-O anchor of reconstruction EER 32.65\% against cosine
+30.85\% over 37{,}611 trials (Section~\ref{sec:identity}), a
 head-to-head win over the WeSpeaker ResNet34 control on the internal trial
 shape, 8.30\% against 10.35\% EER over 20{,}000 identical trials
 (Section~\ref{sec:identity}), and coverage at the bounded-false-accept
@@ -867,11 +869,15 @@ ECAPA-TDNN 0.80--0.90\%~\cite{desplanques2020ecapa}, TitaNet-L
 0.66\%~\cite{koluguri2022titanet}, CAM++ 0.71\%~\cite{wang2023campp},
 ReDimNet-B6 with AS-Norm 0.37\%~\cite{yakovlev2024redimnet}, WavLM-Large
 fine-tuned 0.38\%~\cite{chen2022wavlm}. Commercial speaker-ID APIs publish
-nothing, so any credible public number is the first rung.
+nothing, so any credible public number is the first rung. The best of three
+zero-shot gradings on this list is reconstruction EER 32.65\% and cosine
+EER 30.85\% over 37{,}611 trials, a starting point reported for calibration
+of the reader.
 
 \paragraph{The internal control.} The profile head has also been graded
 head-to-head against a strong production embedding baseline, WeSpeaker's
-ResNet34, on the product's internal trial shape: trials drawn from held-out
+ResNet34~\cite{wang2023wespeaker}, on the product's internal trial shape:
+trials drawn from held-out
 identities of the training corpora, both systems scoring identical trials
 by cosine. At the first grading the profile scored 8.30\% EER against the
 baseline's 10.35\% over 20{,}000 trials across 100 held-out identities. On
@@ -1037,8 +1043,8 @@ Architectural guarantee & The runtime protocol
 production probe \\
 \addlinespace[2pt]
 \textbf{2.} Reconstruction-delta scoring as the verification rule & Novel
-mechanism & The product protocol and the internal control
-(Section~\ref{sec:identity}) \\
+mechanism & The product protocol, the VoxCeleb1-O rows, and the internal
+control (Section~\ref{sec:identity}) \\
 \addlinespace[2pt]
 \textbf{2.} Routing and state-write authority as separate decisions,
 quarantine plus retroactive resolution & Novel as stated policy & Committed
@@ -1487,6 +1493,13 @@ H.~Wang, S.~Zheng, Y.~Chen, L.~Cheng, and Q.~Chen.
 \newblock {CAM++}: A fast and efficient network for speaker verification
 using context-aware masking.
 \newblock \emph{Proc. Interspeech}, pages 5301--5305, 2023.
+
+\bibitem{wang2023wespeaker}
+H.~Wang, C.~Liang, S.~Wang, Z.~Chen, B.~Zhang, X.~Xiang, Y.~Deng, and
+Y.~Qian.
+\newblock {WeSpeaker}: A research and production oriented speaker embedding
+learning toolkit.
+\newblock \emph{Proc. ICASSP}, 2023.
 
 \bibitem{yakovlev2024redimnet}
 I.~Yakovlev, R.~Makarov, A.~Balykin, P.~Malov, A.~Okhotnikov, and
