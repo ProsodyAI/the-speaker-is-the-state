@@ -666,7 +666,7 @@ mechanism is currently narrower (§8.3).
 | Training and serving run the same fold | Measured | Batched training fold equals per-lane serving fold to float32 rounding (rtol \(10^{-4}\), atol \(10^{-6}\)) across checkpoint segment boundaries and mixed lane lengths |
 | Constant-size online state; history-independent step shape | Architectural guarantee | \(d\) fixed by construction; graded end to end by §6.5 |
 | Lane uniqueness under separation | Conditional theorem | Appendix B; the collision rate of §6.2 measures the distance to the precondition |
-| Generative delta as the verification rule | Measured, early | The product protocol and the internal control head-to-head of §6.2 |
+| Generative delta as the verification rule | Measured, early | Vox1-O zero-shot rows, the product protocol, and the internal control head-to-head of §6.2 |
 | Cosine cannot serve as the decision rule on this space | Measured | Impostor best-match cosine median 0.976 with false-accept rate 1.0 on a cross-session identification pool |
 | The clone invariant along a fold at speaker scale | Open | Graded only by `reconstruction_eer`, `recon_separation_rel`, and the jarvis probe. No completed run has certified it at the scale this paper asks |
 | Cross-session persistence on the production path | Open | The two-call test of §6.3, ending on the live production probe, which is the release-relevant read |
@@ -680,11 +680,12 @@ alone (`reconstruction_eer`, `recon_separation_rel`, and the jarvis probe);
 the measured alternative readout, priming the speech loop from accumulated
 voice-prompt snapshots, does not latch the generated voice to the caller
 (§8.4). The measured numbers to date are early: reconstruction EER 0.165 on
-the in-run probe family, a head-to-head win over the WeSpeaker ResNet34
-control on the internal trial shape, 8.30% against 10.35% EER over 20,000
-identical trials (§6.2), and coverage at the bounded-false-accept operating
-point of 0.0025 on the last completed run, which graded an untrained
-margin.
+the in-run probe family, a zero-shot VoxCeleb1-O anchor of reconstruction
+EER 32.65% against cosine 30.85% over 37,611 trials (§6.2), a head-to-head
+win over the WeSpeaker ResNet34 control on the internal trial shape,
+8.30% against 10.35% EER over 20,000 identical trials (§6.2), and coverage
+at the bounded-false-accept operating point of 0.0025 on the last completed
+run, which graded an untrained margin.
 
 ### 6.2 Identity
 
@@ -725,21 +726,24 @@ cosine as the comparable row. Published bars for context (retrieved
 2026-08-04): ECAPA-TDNN 0.80–0.90%, TitaNet-L 0.66%, CAM++ 0.71%,
 ReDimNet-B6+AS-Norm 0.37%, WavLM-Large fine-tuned 0.38%. Commercial
 speaker-ID APIs publish nothing, so any credible public number is the first
-rung.
+rung. The best of three zero-shot gradings on this list is reconstruction
+EER 32.65% and cosine EER 30.85% over 37,611 trials, a starting point
+reported for calibration of the reader.
 
 **The internal control.** The profile head has also been graded head-to-head
 against a strong production embedding baseline, WeSpeaker's ResNet34, on the
 product's internal trial shape: trials drawn from held-out identities of the
 training corpora, both systems scoring identical trials by cosine. At the
 first grading the profile scored 8.30% EER against the baseline's 10.35% over
-20,000 trials across 100 held-out identities, and on a later 112-identity
-trial set it scored 13.86% against 14.23%. The comparison is scoped to the
-internal trial shape: the baseline's published Vox1-O rows sit in the
-production tier above, and on the internal shape the same model degrades to
-10–14% EER, where the architecture's own profile already edges it. Later
-training runs traded profile-space geometry for other objectives and the
-head-to-head re-graded in the baseline's favor; every run's gate re-measures
-it on identical trials.
+20,000 trials across 100 held-out identities. On a later trial set of 20,000
+trials, half target and half impostor, drawn from 8,600 clips across 159
+held-out identities, the profile scored 13.73% against the baseline's
+14.23%. The comparison is scoped to the internal trial shape: the baseline's
+published Vox1-O rows sit in the production tier above, and on the internal
+shape the same model degrades to 10–14% EER, where the architecture's own
+profile already edges it. Later training runs traded profile-space geometry
+for other objectives and the head-to-head re-graded in the baseline's favor;
+every run's gate re-measures it on identical trials.
 
 **The false-accept ladder.** The product claim is *recognition without
 confusion*, which is a statement about false accepts. The reported row is
@@ -850,7 +854,7 @@ fast state step is not mistaken for end-to-end latency.
 | **2.** Each lane has constant-size online state | Architectural guarantee | \(d\) fixed by construction; registry and archive may grow |
 | **2.** Recurrent stepping is independent of elapsed history | Architectural guarantee | The runtime protocol (§6.5): flat latency and memory as T grows |
 | **2.** Cross-session persistence of the recurrent state | Systems claim | The two-call test (§6.3), ending on the live production probe |
-| **2.** Reconstruction-delta scoring as the verification rule | Novel mechanism | The product protocol and the internal control of §6.2 |
+| **2.** Reconstruction-delta scoring as the verification rule | Novel mechanism | The product protocol, the Vox1-O rows, and the internal control of §6.2 |
 | **2.** Routing and state-write authority as separate decisions, quarantine plus retroactive resolution | Novel as stated policy | Committed accuracy approximately 1.0 on free-running replay (§6.2) |
 | Per-speaker models adapted online, claiming audio by likelihood | Established prior art | Soldi et al. measured adaptation beating static models (§7.1) |
 | This composition is novel | Prior-art question | Judge against §7, including the concurrent ARR submission |

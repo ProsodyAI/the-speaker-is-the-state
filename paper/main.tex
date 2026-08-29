@@ -874,14 +874,16 @@ head-to-head against a strong production embedding baseline, WeSpeaker's
 ResNet34, on the product's internal trial shape: trials drawn from held-out
 identities of the training corpora, both systems scoring identical trials
 by cosine. At the first grading the profile scored 8.30\% EER against the
-baseline's 10.35\% over 20{,}000 trials across 100 held-out identities, and
-on a later 112-identity trial set it scored 13.86\% against 14.23\%. The
-comparison is scoped to the internal trial shape: the baseline's published
-Vox1-O rows sit in the production tier above, and on the internal shape the
-same model degrades to 10--14\% EER, where the architecture's own profile
-already edges it. Later training runs traded profile-space geometry for
-other objectives and the head-to-head re-graded in the baseline's favor;
-every run's gate re-measures it on identical trials.
+baseline's 10.35\% over 20{,}000 trials across 100 held-out identities. On
+a later trial set of 20{,}000 trials, half target and half impostor, drawn
+from 8{,}600 clips across 159 held-out identities, the profile scored
+13.73\% against the baseline's 14.23\%. The comparison is scoped to the
+internal trial shape: the baseline's published Vox1-O rows sit in the
+production tier above, and on the internal shape the same model degrades to
+10--14\% EER, where the architecture's own profile already edges it. Later
+training runs traded profile-space geometry for other objectives and the
+head-to-head re-graded in the baseline's favor; every run's gate
+re-measures it on identical trials.
 
 \paragraph{The false-accept ladder.} The product claim is
 \emph{recognition without confusion}, which is a statement about false
