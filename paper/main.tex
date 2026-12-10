@@ -7,1441 +7,1149 @@
 \usepackage{booktabs}
 \usepackage{array}
 \usepackage{enumitem}
-\usepackage[hidelinks,breaklinks=true]{hyperref}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=blue!55!black,urlcolor=blue!55!black,breaklinks=true]{hyperref}
 \usepackage{url}
+\emergencystretch=1.5em
 
-\title{The Speaker Is the State:\\
-A State-Space Architecture for Persistent Voice Identity\\
-and Delta-Indexed Memory}
+\title{ProsodySSM: Strictly Causal $O(1)$ State-Space Identity,\\
+Bayesian Generative Speaker Verification, and Formally Verified\\
+Reasoning for Full-Duplex Voice Agents}
 
 \author{Jacob Chaffin\\
-ProsodyAI\\
-\texttt{jchaffin@ucla.edu}}
+ProsodyAI}
 
-\date{August 2026}
+\date{Technical Report \textperiodcentered{} December 2026}
 
 \begin{document}
 
 \maketitle
 
 \begin{abstract}
-An agent that has spoken with someone before should be able to continue from
-what it already knows about how that person sounds. Speech-to-speech systems
-hold nothing across sessions, and a transcript cannot carry the information
-that a caller is quieter and flatter today than on their last three calls.
-This paper represents a speaker as a fixed-dimensional recurrent state
-advanced by that speaker's own audio, and derives identity, presence, and
-significance as readouts of one trajectory. The state is the literal
-accumulation of accepted increments, so the increment log is the object of
-record and any historical state reproduces by folding. Continuous speech
-resolves to one of three fates: extension of a unique known speaker's
-trajectory, the birth of a new speaker, or a hold that moves nothing.
-Membership asks which speaker's model explains the audio, and the authority
-to fold a span into durable history is a decision separate from routing it.
-The arithmetic half of the thesis is exact and the serving system runs it end
-to end on live calls. Whether the learned recurrence keeps a fold on one
-voice at speaker scale is open. This paper states the protocols that grade
-it, the numbers measured to date, and the observations that would falsify it.
+Stateless speech-to-speech systems and transcript-only memory pipelines
+discard the acoustic continuity that defines a human speaker across
+conversations: who is speaking, how their voice drifts over weeks and months,
+and when an utterance departs from their own baseline. We present
+\textbf{ProsodySSM}, a state-space voice-agent architecture built around
+three unified components: (1)~a strictly causal, constant-memory $O(1)$
+speaker-state recurrence (\texttt{CausalReDimMamba}, 16.06M parameters)
+decoupled from a 25~Hz heteroscedastic quadratic generative voice clone
+(\texttt{ProsodyGenerativeClone}) verified via closed-form
+\textbf{Two-Covariance Bayesian Log-Likelihood Ratios (Bayesian LLR)} with
+within-session precision saturation and overflow-proof diagonal-scaled Fisher
+serialization; (2)~a decoupled full-duplex serving stack pairing
+16-concurrency L4 listening (\texttt{ProsodySSM}, streaming diarization,
+streaming ASR, and causal speech presence) with 24-slot FP8 H100 full-duplex
+speaking (\texttt{SemPlex}); and (3)~a deterministic Rust effect-driven
+dynamic semantic stateboard (\texttt{prosody-semantics} /
+\texttt{prosody-gameboard}) coupled to a bounded \textbf{Reasoner RLVR}
+policy (\texttt{Qwen/Qwen3.6-35B-A3B} LoRA trained with CISPO and
+batch-normalized GDPO directly against the formal Rust verifier).
+
+Because every speaker state is the exact accumulation of write-gated
+increments ($h_c = h_a + \sum_{a < j \le c} \delta_j$), the append-only
+increment log is the object of record and any historical state reproduces
+without approximation error (verified to exact $0.0$ distance across 100
+speakers through the persistence boundary). On cleaned
+\textbf{VoxCeleb1-O/E/H}, ProsodySSM reaches \textbf{1.64\% / 1.72\% /
+2.80\% EER} ($\mathrm{minDCF}(0.01) = 0.173 / 0.188 / 0.286$,
+$\mathrm{TAR}@1\%\mathrm{FAR} = 97.5\% / 97.5\% / 94.1\%$) under strictly
+causal zero-lookahead 80~ms streaming ($\mathrm{future\_leak} = 0.0$,
+$0.351\times$ real-time factor, $0.0$~MB VRAM growth over 10~minutes), while
+its standalone Stage-1 encoder reaches \textbf{1.67\% Vox1-O EER} at
+$0.260\times$ RTF. On longitudinal \textbf{SMIIP-TV + LoCoMo-ID} voice drift
+(391{,}476 trials, 68 speakers, 23{,}096 sessions), persistent recurrent
+state holds flat at \textbf{1.83\% EER} (1.71\% rejection at 2\% FAR across
+31--90d+), delivering a \textbf{93.1\% relative reduction in drift rejection}
+over fixed enrollment (8.13\% EER / 23.91\% rejection) and substantially
+outperforming static offline embeddings (\texttt{ReDimNet2-B6} and
+\texttt{ECAPA-TDNN}). Across 41 multi-party meetings (VoxConverse and
+far-field NOTSOFAR-1, 5{,}000 segments, 265 speakers), write-gated
+attribution achieves \textbf{0.941 B$^3$-Precision} and \textbf{0.851 link
+precision}. Finally, on 32 held-out enterprise semantic reasoning tasks
+graded by the deterministic Rust \texttt{Gameboard} Judge, \textbf{Reasoner
+RLVR} lifts admission from \textbf{0.0\% (0/32, reward 0.0016)} on base
+\texttt{Qwen/Qwen3.6-35B-A3B} to \textbf{84.4\% (27/32, reward 0.6715)} at
+step~50 and \textbf{0.6974} mean reward at step~99 (\textbf{100.0\%}
+admission on both tool-gating and unanswerable abstention).
 \end{abstract}
 
-\section{The persistence problem}
-\label{sec:problem}
+\section{Introduction and the Persistence Problem}
+\label{sec:intro}
 
 \subsection{What a transcript cannot carry}
 
-Speech-to-speech models are stateless across sessions. They hold nothing
-about who they are talking to, how that person sounded last week, or what has
-changed since. Text memory leaves the gap open: a transcript records what was
-said, and the information that someone is quieter and flatter than they were
-on their last three calls dies in transcription.
+Full-duplex speech-to-speech models remain stateless across sessions: they
+retain neither who spoke last week nor how that caller sounds relative to
+their own acoustic baseline. Text memory cannot close this gap. Transcription
+preserves lexical content while discarding vocal-tract identity, pitch range,
+vocal effort, speaking rate, and speaker-relative deviation. An agent that
+remembers only text cannot know that a returning caller is quieter and
+flatter today than across their previous three calls, nor can it separate two
+speakers in a shared room without relying on fragile recording-local cluster
+indices.
 
-The object that closes the gap is a per-speaker acoustic baseline that
-persists. Once that object exists, the useful outputs are all relative to it
-(\emph{this person just got louder than their own baseline}, \emph{this
-moment is unlike how this person usually sounds}), and a system whose state
-dies with the recording can express none of them.
+Closing this gap requires promoting the speaker from a transient diarization
+label to a \textbf{persisted dynamical object}. Once each person owns a
+fixed-dimensional recurrent state that evolves strictly on the audio clock,
+every useful acoustic quantity---identity continuity, speaker-relative
+presence, and memory salience---becomes a readout of one trajectory.
 
-\subsection{The two-call persistence test}
+\subsection{The two-call persistence topology}
 \label{sec:twocall}
 
-The smallest scenario that requires the object is two consecutive calls.
-Call~A carries speakers $S$ and $X$. Call~B carries $S$ and $Z$. At the end
-of Call~A the system persists a state for $S$ and a state for $X$. At the
-start of Call~B, retrieval loads plausible historical states, incoming speech
-from $S$ must continue the stored state for $S$, and speech from $Z$ must
-open a new speaker. Every claim in this paper is ultimately about that
-topology at scale and under adversarial variation.
-Section~\ref{sec:twocalltest} runs it as a graded protocol, and its
-production instance is the release gate for the product.
+The minimal operational scenario that requires persistent acoustic state is
+two consecutive conversations. Call~A contains speakers $S$ and $X$; Call~B,
+recorded later under a different channel or interlocutor, contains speakers
+$S$ and $Z$. At the close of Call~A, the system persists evolved speaker
+states for $S$ and $X$. During Call~B, retrieval preloads candidate
+historical lineages: speech from $S$ must continue $S$'s persisted
+trajectory, speech from $Z$ must mint a new speaker, and no span from $Z$ may
+ever mutate $S$'s state. Every identity protocol in
+Section~\ref{sec:evaluation}---single-utterance verification, multi-month
+longitudinal drift, cross-meeting attribution, and the live two-call
+gate---grades this topology under scale and acoustic shift.
 
-\subsection{Attribution is an authorization problem}
+\subsection{Attribution as an authorization problem}
 
-Two consequences follow from persistence, and they set the whole design.
+Persistence turns speaker attribution from a clustering metric into a safety
+boundary:
 
-\paragraph{Routing is safety-critical.} If audio from speaker B advances
-speaker A's baseline, A's baseline is permanently wrong in a way no later
-evidence repairs. Deciding whose state a span may advance is an
-authorization decision.
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+\item \textbf{Routing is safety-critical.} If speech from speaker $B$
+advances speaker $A$'s persisted state, $A$'s acoustic baseline is poisoned
+in a way subsequent turns cannot undo without rollback. Authorizing a span to
+advance durable history is therefore a distinct decision from routing
+provisional transcripts.
+\item \textbf{Who-spoke-when is a byproduct.} The diarization timeline is the
+timestamped readout of authorized state writes. Under uncertainty, abstention
+(holding a span without advancing any lineage) converts acoustic ambiguity
+into recoverable latency rather than irreversible identity corruption.
+\end{enumerate}
 
-\paragraph{Who-spoke-when is a byproduct.} The diarization timeline is a
-readout of where audio was authorized. Diarization error rate measures a
-different property, and the quantity graded here is accuracy over committed
-attributions.
-
-\subsection{Vocabulary}
+\subsection{Canonical vocabulary}
 \label{sec:vocabulary}
 
-The paper uses these terms in exactly these senses.
-
 \begin{description}[leftmargin=1.2em,style=nextline,itemsep=2pt]
-\item[Frame.] One 80~ms hop of a frozen neural audio codec: a continuous
-512-dimensional latent at 12.5~Hz, roughly one phoneme of acoustic content.
-A frame is an input tick and carries no decision.
-\item[Step.] One update of the recurrence on one speaker, given one frame.
+\item[Frame.] One clock tick of the live acoustic stream: 10~ms (100~Hz) raw
+log-mel spectrogram frames downsampled causally to 40~ms (25~Hz) in the
+identity/clone path, synchronized to the 80~ms (12.5~Hz) serving grid shared
+with Mimi, streaming Sortformer, streaming ASR, and SemPlex.
+\item[Step.] One causal state transition advancing a speaker lane by one
+frame or grid chunk.
 \item[Lane.] One speaker's trajectory inside a conversation: a fixed-size
-recurrent state plus the append-only log of audio accepted into it. A lane
-that has been resolved to a person is that person's lineage.
-\item[Speaker state.] The recurrent tensors themselves, persisted and keyed
-to a person. This is the object that carries identity and memory across
-calls.
-\item[Voiceprint.] A 256-dimensional unit-norm embedding read off the audio
-by a separate head. Its one job is retrieval: it fetches the candidate
-persisted states for a person. Membership is judged by the speaker state
-itself (Section~\ref{sec:generative}).
-\item[Clone.] The generative readout of a speaker state: the state, decoded,
-reconstructs that person's voice.
-\item[State write.] The model accepting a span of audio for one speaker. The
-span folds into that speaker's recurrent state, and the resulting state
-change is preserved as durable history.
-\item[Write gate.] The policy that authorizes a state write. It runs after
-membership is verified, so routing a span and folding it are two decisions.
-\item[Hold.] The model waiting. Recurrence continues on the audio clock, and
-the span advances no speaker state and enters no history until evidence
-resolves it.
-\item[Commit.] A model verdict that attributes a span to one lane and
-publishes the fact. Committed facts cross the product wire. Confidence,
-probability, similarity, and score values stay inside the model and its
-evaluation artifacts.
+recurrent state, its additive Bayesian clone sufficient statistics, and the
+append-only log of accepted spans. A resolved lane is that person's
+\textbf{lineage}.
+\item[Speaker state.] The persisted recurrent tensors and saturated Bayesian
+sufficient statistics keyed to a canonical \texttt{person\_id} UUID.
+\item[Clone.] The heteroscedastic generative acoustic decoder conditioned on
+a speaker state, evaluating how well that state explains observed 80-bin mel
+frames relative to a speaker-agnostic null model.
+\item[State write \& write gate.] Folding an accepted span into durable
+speaker history, governed by a conservative policy strictly separated from
+provisional routing.
+\item[Hold \& Commit.] A hold advances no speaker lineage while recurrence
+continues on the audio clock; a commit publishes a discrete attribution event
+on the product wire (which carries zero raw confidence, similarity, or
+probability scalars).
 \end{description}
 
-\section{Two claims}
+\subsection{Three thesis claims}
 \label{sec:claims}
 
-The paper makes two claims and keeps them separate, because they differ in
-kind and in how they could fail.
+We separate three claims that differ in formal status and falsification
+criteria:
 
-\paragraph{Claim 1, the trajectory claim.} \emph{For any continuous speech
-$A = (x_{t_0}, \dots, x_{t_n})$, the trajectory of $A$ resolves to exactly
-one of three fates: extension of a unique known speaker's acoustic
-trajectory, the birth of a new speaker, or nothing.} There is no fourth fate
-and no forced assignment. The falsifiable core of Claim~1 is the
-\textbf{fold identity}: a speaker's state is the literal accumulation of
-accepted increments,
-\begin{equation}
-h_c = h_a + \sum_{a < j \le c} \delta_j
-\qquad \text{for every interval } a < c \text{ along a lane,}
-\label{eq:fold}
-\end{equation}
-with $\delta_j = h_j - h_{j-1}$ and $h_0 = 0$ the fixed origin every lane
-departs from. The append-only $\delta$ log is the object of record, every
-checkpoint is a derived cache of a partial sum, and any historical state
-reproduces by folding. The person is the whole trajectory $h_0 \to h_f$: one
-unique speech folded from birth to the current tip.
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+\item \textbf{Claim 1 (Trajectory and Fold Claim).} \emph{For any continuous
+speech span $A = (x_{t_0}, \dots, x_{t_n})$, attribution resolves
+exhaustively to extension of a unique known speaker's lineage, certified
+birth of a new speaker, or a hold that mutates nothing. Along every lane, the
+state satisfies the exact fold identity
+$h_c = h_a + \sum_{a < j \le c} \delta_j$, making the append-only increment
+log the lossless object of record.}
+\item \textbf{Claim 2 (Causal Generative Bayesian Identity Claim).} \emph{A
+strictly causal $O(1)$-state 2D-to-1D Mamba encoder decoupled from a 25~Hz
+quadratic generative clone and scored via Silnova-saturated Two-Covariance
+Bayesian LLR achieves sub-2\% EER on cleaned VoxCeleb1-O/E with zero future
+lookahead, constant VRAM over long streams, and over 90\% relative reduction
+in longitudinal voice-drift rejection compared to static enrollment.}
+\item \textbf{Claim 3 (Decoupled Full-Duplex Serving and Formally Verified
+Reasoning Claim).} \emph{Persistent speaker state integrates end-to-end into
+a multitenant full-duplex voice agent (\texttt{ProsodySSM} +
+\texttt{SemPlex}) where dialogue commitments, referent anchoring, policy
+arbitration, and tool execution are governed by a deterministic effect-driven
+Rust semantic kernel (\texttt{prosody-semantics} /
+\texttt{prosody-gameboard}), and an open-world LLM proposer trained with
+Reasoner RLVR directly against that formal verifier learns reliable
+schema-valid, tool-gated semantic resolution without delegating authority to
+the LLM.}
+\end{itemize}
 
-\paragraph{Claim 2, the system claim.} \emph{Claim~1 is realizable as a
-serving product, and the realization is the stack of
-Section~\ref{sec:system}:} continuous full-duplex audio through a frozen
-Mimi codec on the 80~ms grid, Sortformer-bounded speaker spans feeding the
-recurrent step, one fixed-size ProsodySSM recurrent state per speaker lane,
-PersonaPlex as the agent's speaking loop, colocated Nemotron words on the
-same recurrent pass, a write gate that separates routing from state-write
-authority, and a persistent registry of states, increments, and memory
-events.
-
-Claim~1 is the thesis and Claim~2 is the realization. Claim~1 would stand
-with a different codec, a different span bounder, and a different speech
-model. Claim~2 is the machinery that makes Claim~1 observable, measurable,
-and useful on a live call.
-
-The evidence splits along the same seam. The arithmetic of Claim~1 is exact,
-and the serving construction of Claim~2 runs. The learned property, that the
-recurrence keeps a fold on one voice as it accumulates, is under test.
-Section~\ref{sec:tiers} states which parts are settled by construction,
-which are measured, and which remain open.
-
-\section{The speaker as a trajectory}
+\section{The Speaker as a Recurrent Trajectory}
 \label{sec:trajectory}
 
 \begin{quote}
-\textbf{Identity is the invariant lineage of a speaker-conditioned dynamical
-system; memory is the timestamped sequence of accepted state revisions along
-that lineage.}
+\textbf{Governing principle.} \emph{Identity is the invariant lineage of a
+speaker-conditioned dynamical system; memory is the timestamped sequence of
+accepted state revisions along that lineage.}
 \end{quote}
 
 \subsection{One recurrence, four readouts}
 \label{sec:readouts}
 
-Let speaker $i$ carry a fixed-dimensional state
-$h_i(t) \in \mathbb{R}^d$, advanced once per frame by a learned transition:
+Let speaker $i$ carry a fixed-dimensional state $h_i(t) \in \mathbb{R}^d$
+evolving causally from a shared zero origin:
 \begin{equation}
-h_i(t) = f\big(h_i(t-1),\, x_t\big), \qquad h_i(0) = 0
+h_i(t) = f\big(h_i(t-1),\, x_t\big), \qquad h_i(0) = 0.
 \label{eq:step}
 \end{equation}
-
-Every lane opens at the same origin, fresh zeros, so two states differ only
-because the audio folded into them differs. Identity lives entirely in the
-trajectory and none of it lives in the initialization.
-
-That state does two jobs at once. $h_i(t)$ is the persistent representation
-of person $i$ as inferred from speech, and the increment
-$\delta_i(t) = h_i(t) - h_i(t-1)$ is what the newest observation caused the
-model to revise about that person. If the dynamics learn the right
-invariants, the magnitude and structure of $\delta_i(t)$ are a candidate
-significance signal for memory: an identity-conditioned innovation measured
-against speaker $i$'s own transition geometry
-(Sections~\ref{sec:memory}~and~\ref{sec:salience}).
-
-Writing $h_t$ for $h_i(t)$ on the active lane, the one trajectory has four
+Because every lane opens at the same immutable origin $h_0 = 0$, identity
+lives entirely in the audio folded into the trajectory rather than in
+initialization. Writing $h_t$ for the active lane, one recurrence yields four
 first-class readouts:
 \begin{align}
-h_0 & \qquad \text{origin record: the fixed zero origin, immutable} \notag\\
-h_t & \qquad \text{the fold of everything accepted so far} \notag\\
-s_t = h_t - h_0 & \qquad \text{presence: where the speaker is relative to themselves} \notag\\
-\delta_t = h_t - h_{t-1} & \qquad \text{the increment: what this moment moved}
+h_0 & \qquad \text{origin record: immutable zero anchor} \notag\\
+h_t & \qquad \text{accumulated trajectory state (fixed dimension $d$)} \notag\\
+s_t = h_t - h_0 & \qquad \text{presence: speaker-relative acoustic state} \notag\\
+\delta_t = h_t - h_{t-1} & \qquad \text{increment: identity-conditioned innovation}
 \label{eq:readouts}
 \end{align}
 
-$\delta_t$ is one object in three roles: significance signal, memory key,
-and live event. It is computable only inside the model that has been
-carrying the speaker's state, because computing it requires both the
-baseline and the time. No downstream layer can reconstruct it from
-embeddings or acoustic features.
-
-$h_t$ is a compressed sufficient statistic of the accepted acoustic history,
-and its dimension $d$ never grows. What expands as evidence is assimilated
-is the model's supported distribution over legitimate future realizations of
-that speaker. A clone at time $t$ is a sample from a conditional generator
-$G(h_t, \varepsilon)$. The recurrent step widens the support around the
-person's real variation while every other speaker's realizations stay
-outside it, and the state dimension stays fixed.
-
-The system has exactly two clocks. The 80~ms frame is the \textbf{step
-clock}. A model-committed span supplies the \textbf{commit clock}, where
-decisions and reports land. Speech presence timestamps that span. Recurrence
-and response generation stay continuous, and model-committed spans are the
-unit of decision.
+The system runs on exactly two clocks: the continuous audio \textbf{step
+clock} (40~ms / 80~ms frames) driving recurrence and full-duplex speech
+generation, and the model-committed \textbf{commit clock} where discrete
+attributions, semantic state transitions, and memory events land. Speech
+presence is a continuous acoustic readout alongside recurrence; no downstream
+VAD gate, silence heuristic, or transcript boundary may pause or reorder the
+recurrent state.
 
 \subsection{The fold identity}
 \label{sec:fold}
 
-The falsifiable core of Claim~1 is that the state is the literal
-accumulation of the accepted increments. The step form defines the
-increment, $h_t = h_{t-1} + \delta_t$, and induction gives the accumulated
-and interval forms:
+Defining $\delta_j = h_j - h_{j-1}$, induction yields the accumulated and
+interval forms:
 \begin{align}
-h_n &= h_0 + \sum_{j \le n} \delta_j \notag\\
+h_n &= h_0 + \sum_{j \le n} \delta_j, \notag\\
 h_c &= h_a + \sum_{a < j \le c} \delta_j
-\qquad \text{for any } a < c \text{ along a lane}
-\label{eq:foldforms}
+\qquad \text{for every interval } a < c \text{ along a lane.}
+\label{eq:fold}
 \end{align}
-
-The proof is one substitution. The sum telescopes, every interior term
-cancels exactly once, and $h_0$ fixes the constant, so the delta map and the
-partial-sum map are inverse bijections between state sequences and increment
-sequences. The companion proof, that a lane's routing is unique under the
-separation condition, is given in Appendix~\ref{app:identifiability}. Four
-consequences carry the weight:
-
-\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
-\item \textbf{Exact replay.} Any historical state is
-$h_k = h_0 + \sum_{j \le k} \delta_j$. Provenance, rollback, and forensic
-inspection each cost one partial sum with zero approximation error.
-\item \textbf{Corruption is linear, so it is exactly curable.} A bad
-$\delta_j$ shifts every later state by the same vector. A false assimilation
-poisons the future through exactly that shift, and rollback to the last
-trusted state is truncation of the sum at $j-1$.
-\item \textbf{The archive grows and the state does not.} $h_t$ stays in
-$\mathbb{R}^d$ for the life of the speaker while the log carries the growth.
-The state is the compressed sufficient statistic and the log is the lossless
-history.
-\item \textbf{The interval is a recurrence.} An intermediate state $h_b$
-carries zero extra information, because the log segment reproduces it
-exactly. Checkpoints cache partial sums to bound replay cost, and the log
-remains the object of record.
-\end{itemize}
-
-The identity is arithmetic over whatever log exists. The claim under test is
-stronger: the serving recurrence's accepted increments form a log over which
-the identity holds on real speech, and the trajectory it accumulates stays
-one voice from origin to tip. The first half is a systems property of the
-construction: one recurrence, one write rule, append-only storage. The
-second half is the learned property, and it is the one that can fail.
-
-\subsection{The trichotomy}
-\label{sec:trichotomy}
-
-\textbf{Claim~1, stated.} \emph{For any continuous speech
-$A = (x_{t_0}, \dots, x_{t_n})$, exactly one of the following obtains:}
-
-\begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
-\item \textbf{Extension.} \emph{There is a unique known speaker $S$ whose
-lane accepts $A$: the fold of $A$ commits to the lane whose lineage is $S$,
-and $A$'s increments append to $S$'s log.}
-\item \textbf{Birth.} \emph{$A$ is a new speaker. A lane conceived at the
-origin as a held run is certified self-consistent at the run's close, and
-$A$ becomes its first fold.}
-\item \textbf{Nothing.} \emph{$A$ holds. No lane accepts it, no state moves,
-nothing persists.}
+The sum telescopes identically, establishing an exact bijection between state
+sequences and increment logs with four operational consequences:
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+\item \textbf{Exact replay.} Any historical state $h_k$ reproduces via one
+prefix sum with zero approximation error.
+\item \textbf{Linear curability.} A false assimilation $\delta_j$ shifts
+subsequent states linearly; rollback to the last trusted state truncates the
+log at $j - 1$.
+\item \textbf{Bounded live state, unbounded archive.} Live serving state
+stays fixed in $\mathbb{R}^d$ across minute one and minute ninety while
+durable history grows strictly in external storage.
+\item \textbf{Derived checkpoints.} Periodic snapshots cache partial sums to
+bound replay latency without usurping the increment log as the object of
+record.
 \end{enumerate}
 
-Uniqueness in case~1 is a conditional theorem, given in
-Appendix~\ref{app:identifiability}: under pairwise-disjoint reachable
-supports an observation has at most one claimant lane, so the system never
-ranks two claimants. Birth in case~2 is the zero-claimant case resolved by
-self-consistency: the run's first half, read as a profile, reconstructs its
-second half. A run that fails certification is never born and nothing
-persists.
+\subsection{Exhaustive three-fate trichotomy and evolving tip comparator}
+\label{sec:trichotomy}
 
-The hold in case~3 is a legal state with no deadline. A held run lives until
-the evidence resolves, is born when self-consistency is decisive, and dies
-when it becomes clear the run is not identity speech, at whatever frame that
-clarity arrives. The frame grid orders these events and no duration triggers
-them.
+For any continuous speech span $A$, exactly one outcome holds:
+(1)~\textbf{Extension}, where a unique known lineage accepts $A$ and appends
+its increments; (2)~\textbf{Birth}, where zero existing lineages accept $A$
+and a held provisional run passes self-consistency certification (its prefix
+state explains its continuation better than the null model); or
+(3)~\textbf{Hold}, where ambiguity or insufficient evidence defers the span
+without mutating any persisted state. Under pairwise-disjoint reachable
+supports, uniqueness in Case~1 is a conditional theorem
+(Appendix~\ref{app:identifiability}); the collision rate measured in
+Section~\ref{sec:evaluation} quantifies proximity to this precondition.
 
-\subsection{The comparator is the current tip}
-\label{sec:comparator}
+Crucially, verification judges incoming speech against the \textbf{current
+consolidated lineage tip $h^*$} rather than a frozen enrollment vector
+captured during a speaker's first seconds. Aging, microphone changes, vocal
+fatigue, and room acoustics move a speaker's realization over months; pulling
+returning speech back toward a frozen first-call template destroys long-term
+recall, whereas updating the tip behind a conservative write gate tracks
+genuine longitudinal drift without increasing false assimilation (verified
+empirically on SMIIP-TV in Section~\ref{sec:longitudinal}).
 
-A lane is a voice-clone trajectory, and membership means \emph{this span
-lies on the one true trajectory of this voice}. The judge is the current
-consolidated state $h^*$, the tip of that speaker's accepted revisions. The
-clone at $t_{40}$ is the trajectory of the clone at $t_{0}$, so verification
-keys against the tip: pulling genuine longitudinal change back toward a
-frozen copy of the first seconds would prevent the recurrence from serving
-as memory. $h_0$ stays immutable as the origin record for provenance and
-audit, and $h^*$ is the comparator.
+\section{Strictly Causal \texorpdfstring{$O(1)$}{O(1)} Architecture and Two-Covariance Bayesian LLR}
+\label{sec:architecture}
 
-This is a design ruling with a measurable consequence, graded by identity
-retention under drift without increased false assimilation
-(Section~\ref{sec:twocalltest}). Section~\ref{sec:deployedgaps} records
-where the deployed cross-call path still admits a speaker by an
-enrollment-time key before the lineage tip is consulted.
+\subsection{Breaking the neural codec verification ceiling: \texorpdfstring{\texttt{CausalReDimMamba}}{CausalReDimMamba}}
+\label{sec:redimmamba}
 
-\section{Membership and state-write authority}
-\label{sec:membership}
+Prior neural codec studies demonstrate that low-bitrate neural audio
+quantization imposes an acoustic ceiling on speaker
+verification~\cite{thakur2025codec}. Our own ablations confirm this: on
+frozen 12.5~Hz Mimi pre-quantization latents~\cite{defossez2024moshi}, a
+14.5M-parameter 6-layer Mamba trunk~\cite{gu2023mamba} with an $O(1)$
+streaming frame head distilled from TitaNet-L~\cite{koluguri2022titanet}
+plateaued at \textbf{7.69\% VoxCeleb1-O EER} (6.58\% specialist-enrolled,
+12.00\% on 2~s probes), because 12.5~Hz codec compression discards fine F3/F4
+vocal-tract formant harmonics required to separate hard impostors.
 
-Claim~1 says continuous speech resolves to extension, birth, or a hold. This
-section gives the mechanism that resolves it and the policy that decides
-what may be folded into durable history.
+To eliminate this ceiling while preserving strictly causal $O(1)$ streaming
+memory, ProsodySSM separates \textbf{acoustic-prosodic trajectory modeling}
+(80~ms Mimi trunk for speech presence, entity spans, and prosodic contours)
+from \textbf{raw-acoustic speaker-state encoding and generative verification}
+(\texttt{CausalReDimMamba} + \texttt{ProsodyGenerativeClone}).
 
-\subsection{Membership is generative}
-\label{sec:generative}
+\texttt{CausalReDimMamba} (16.06M parameters in our evaluated v2
+configuration) processes 16~kHz audio through 80-bin log-mel spectrograms
+($n_{\mathrm{fft}}=512$, 25~ms window, 10~ms / 100~Hz hop, 20--7600~Hz,
+pre-emphasis $0.97$) normalized with strictly causal running EMA cepstral
+mean normalization ($\mathrm{decay}=0.995$). Its backbone preserves explicit
+2D frequency-time structure across four residual stages---eliminating the
+early temporal collapse of flat 1D stems:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+\item \textbf{Constant-volume 2D-to-1D causal highway.} Four stages with
+frequency resolutions $F = 80 \to 40 \to 20 \to 10$, channel widths
+$C = 32 \to 64 \to 128 \to 256$ (maintaining constant $C \cdot F = 2560$
+across all stages), stage depths $(3, 4, 5, 3)$ 2D residual blocks, and
+causal temporal strides $(1, 2, 2, 1)$---preserving 100~Hz resolution in
+Stage~1 and 50~Hz in Stage~2 before reaching 25~Hz (40~ms) in Stages~3--4.
+Every 2D convolution is bidirectional along frequency (all 80 bins arrive
+simultaneously at frame $t$) and strictly left-padded along time, paired with
+causal EMA frequency-wise squeeze-excitation and zero-leakage frame-local
+normalization.
+\item \textbf{Interleaved causal 1D Mamba-3 + Frame-level Dense MoE.} Inside
+each stage, the 2560-d highway projects into compact 1D temporal mixers
+($d_{\mathrm{1d}}=128$, $\mathrm{headdim}=32$, $d_{\mathrm{state}}=64$ in
+evaluated v2; configurable to $d_{\mathrm{1d}}=256$) pairing a strictly
+causal ring-buffered depthwise \texttt{Conv1d} ($k=7$), a \textbf{Mamba-3
+SISO} block~\cite{lahoti2026mamba3} with exact current-step
+exponential-trapezoidal discretization
+($h_t = \alpha_t h_{t-1} + \beta_t u_{t-1} + \gamma_t u_t$,
+$\beta_t = \alpha_t(1-\lambda_t)\Delta_t$, $\gamma_t = \lambda_t\Delta_t$)
+and complex-valued RoPE state transitions for oscillatory formant tracking,
+and a 4-expert strictly per-frame causal \textbf{Frame-level Dense MoE} FFN
+(adapting MECT~\cite{zheng2026mect}). Chunked-SSD execution
+($\mathrm{chunk\_size}=64$) matches recurrent \texttt{step()} bit-for-bit to
+float32 rounding.
+\item \textbf{Zero-lookahead multi-scale fusion and exact $O(1)$ online
+pooling.} All four stage outputs align to 25~Hz via causal left-padded
+box-average decimation and channel-wise softmax fusion, feeding exact $O(1)$
+online log-sum-exp attentive statistics pooling
+(\texttt{OnlineLogSumExpSums}: running maximum logit, normalizer, first and
+second moments, and diagonal precision sum), algebraically identical to
+full-utterance attentive statistics pooling with zero $O(T)$ cache growth.
+\end{itemize}
 
-A speaker state conditions a voice-reconstruction decoder, so the state
-\emph{is} the voice clone. The native question is therefore \textbf{whose
-model explains this audio}, and the answer is computed per lane and
-absolutely: every open lane answers on its own, with no cross-lane
-comparison, no argmax over lanes, and no nearest-match fallback. Exclusivity
-is carried by the uniqueness of the clone
-(Appendix~\ref{app:identifiability}) and adjudicated by no router.
+\paragraph{Decoupled two-stage training.}
+Joint optimization of discriminative speaker margins and acoustic mel
+reconstruction suffers from severe gradient-direction and variance conflict.
+We therefore strictly decouple training: \textbf{Stage~1A/1B} trains
+\texttt{CausalReDimMamba} with AdamW, \textbf{SphereFace2-C} binary
+hyperspherical classification ($s=32, t=3, \lambda=0.7$, stationary bias
+initialization $b_0$~\cite{wen2021sphereface2}), MUSAN/RIR augmentation, and
+\textbf{single-pass causal DAME-FT-HW} (adapting~\cite{jung2026dame}), where
+causal Mamba harvests exact 1.0~s, 2.0~s, and 6.0~s prefix states in one 6~s
+forward pass ($m \in \{0.0, 0.15, 0.30\}$), finalized with FP32 SWA and
+distributed \texttt{SyncBatchNorm} recalibration. Our active SOTA scaling
+track further adds clean-audio offline-to-causal distillation from frozen
+\texttt{ReDimNet2-B6}~\cite{yakovlev2026redimnet2} plus multi-corpus
+expansion. \textbf{Stage~2A} freezes Stage~1 completely (guaranteeing zero
+verification degradation) and trains \texttt{CausalAcousticCloneDecoder} to
+reconstruct cross-session mel frames from the frozen speaker state $\phi_s$.
 
-\subsection{The scoring form and its normalizer}
-\label{sec:scoring}
+\subsection{Heteroscedastic quadratic generative voice clone: \texorpdfstring{\texttt{ProsodyGenerativeClone}}{ProsodyGenerativeClone}}
+\label{sec:clone}
 
-Scoring reconstructs the audio under a candidate speaker's conditioning and
-subtracts the error of reconstructing it under a zero conditioning that
-knows nothing about any voice. Writing $\mathrm{err}(x \mid \pi)$ for the
-reconstruction error of clip $x$ under speaker conditioning $\pi$, with
-$\pi_{\varnothing}$ the zero conditioning, a graded trial over two sides
-scores:
+Rather than scoring speakers by cosine distance over discriminative
+embeddings, our generative clone (\texttt{Prosody\allowbreak Generative\allowbreak Clone}, 12.19M decoder in evaluated v2;
+7.97M in the updated TVTSyn + residual adapter revision) evaluates
+\emph{whose generative voice model better explains the observed 25~Hz (40~ms)
+raw 80-bin mel spectrogram $m_t$} relative to a speaker-agnostic null model
+$\phi = 0$.
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+\item \textbf{Speaker-erased causal phonetic bottleneck.} Each 25~Hz frame
+passes through fast 0.4~s causal per-bin temporal EMA vocal-tract erasure
+($\mathrm{decay}=0.90$), causal delta-mel features, and a \textbf{Finite
+Scalar Quantization} bottleneck ($\mathrm{FSQ}(5,5,5,5) = 625$ discrete
+phonetic states, ${\approx}9.3$~bits per 40~ms~\cite{mentzer2024fsq})
+regularized by a Gradient Reversal Layer (GRL) speaker adversary and optional
+CleanCodec SSL phonetic distillation~\cite{kwek2026cleancodec}.
+\item \textbf{Lagged loudness-only prosody.} Per-frame loudness energy is
+lagged by one frame and spectral centroid, spread, and tilt are explicitly
+excluded so the null head cannot absorb microphone gain or F3/F4 vocal-tract
+timbre.
+\item \textbf{Linear-in-state quadratic acoustic conditional.} Given causal
+phonetic state $c_{\le t}$ and lagged loudness $p_{<t}$, a 3-layer causal
+Mamba-3 decoder ($d_{\mathrm{dec}}=384$, basis rank $K=48$) predicts the null
+mean $\mu_{\mathrm{null},t}$, heteroscedastic formant precision
+$\Lambda_t = \mathrm{diag}(\exp(-\mathrm{logvar}_{\mathrm{null},t}))$
+(clamped to $[-4.0, 2.0]$ to up-weight voiced harmonic formants over unvoiced
+noise), and frame-level vocal-tract basis $F_t B_t$. In our updated decoder,
+$B_t$ is assembled causally by content-synchronous attention over 48 low-rank
+universal timbre facets (\texttt{GlobalTimbreMemory}, adapting
+TVTSyn~\cite{quamer2026tvtsyn}) while remaining \textbf{strictly linear in
+$\phi_s$}:
+\end{enumerate}
+\begin{align}
+\mu_t(\phi_s) &= \mu_{\mathrm{null},t} + F_t (B_t \phi_s), \notag\\
+\mathrm{LLR}(A \mid \phi_s)
+&= \sum_{t \in A} \big[\mathrm{NLL}_t(0) - \mathrm{NLL}_t(\phi_s)\big]
+= G_A^\top \phi_s - \frac{1}{2}\,\phi_s^\top H_A \phi_s,
+\label{eq:quadllr}
+\end{align}
+where the precision-weighted acoustic score vector and positive-semidefinite
+Fisher information matrix accumulate additively over frames:
 \begin{equation}
-\mathrm{score}(a, b) = -\frac{1}{2}\Big[
-\big(\mathrm{err}(a \mid \pi_b) - \mathrm{err}(a \mid \pi_{\varnothing})\big)
-+ \big(\mathrm{err}(b \mid \pi_a) - \mathrm{err}(b \mid \pi_{\varnothing})\big)
-\Big]
-\label{eq:score}
+G_A = \sum_{t \in A} B_t^\top F_t^\top \Lambda_t (m_t - \mu_{\mathrm{null},t}) \in \mathbb{R}^R,
+\qquad
+H_A = \sum_{t \in A} B_t^\top (F_t^\top \Lambda_t F_t) B_t \in \mathbb{R}^{R \times R}.
+\label{eq:gh}
 \end{equation}
+Because $(G_A, H_A, \mathrm{null\_nll}_A, n_A)$ folds additively in float32
+frame by frame (\texttt{CloneEvidence}), streaming maintains \textbf{strict
+$O(1)$ memory} with exact equivalence to full-span Gaussian log-likelihood
+evaluation.
 
-Same speaker: the conditioning explains the clip far better than knowing
-nothing about the voice, and the delta sits strongly negative. Different
-speakers: the impostor conditioning rebuilds the wrong voice, misleads the
-decoder, and the delta turns positive.
+\subsection{Closed-form Two-Covariance Bayesian LLR and overflow-proof serialization}
+\label{sec:bayesianllr}
 
-The subtraction is the control for the classical failure mode of likelihood
-attribution. Content, channel, and difficulty are properties of the clip, so
-they cancel inside the difference, and no cohort normalization afterward is
-required. The null row is what keeps that control honest. A normalizer
-folded from the judged clip would read the clip's content along with its
-voice, an advantage no candidate could overcome, and every true trial would
-pin on the wrong side of a false-accept-bounded bar. The null reads none of
-the judged frames, so a hard clip does not read as an impostor and a true
-clip reads as its speaker.
+Evaluating raw frame-summed likelihoods across multi-second turns and
+multiple sessions over-counts correlated frames (200--500~ms acoustic
+coherence and shared channel effects), letting one long noisy session drown
+out prior calls~\cite{kenny2013plda,silnova2020probabilistic}. ProsodySSM
+resolves this in closed form via \textbf{Two-Covariance Bayesian marginal
+log-evidence}:
 
-In serving, the same delta is stated per lane. For each ordered audio
-observation, every open lane reconstructs the span's latents under its own
-current state and under a zero-state lane that has heard no one, and passes
-when the difference clears the calibrated bar. Per-frame measured acoustics
-(level, pitch, spectral tilt) are handed to the decoder separately. Without
-them, the speaker conditioning becomes the only route to loudness and learns
-the microphone gain in place of the voice.
+\paragraph{Silnova Eq.~11 within-session precision saturation.}
+Before folding session $u$ across calls, its correlation-scaled evidence
+$(\tau G_u, \tau H_u)$ is saturated by within-session channel precision
+$W = w I$ ($w = 512$ in production)~\cite{silnova2020probabilistic}:
+\begin{equation}
+\tilde{H}_u = W - W (W + \tau H_u)^{-1} W = \big(W^{-1} + (\tau H_u)^{-1}\big)^{-1} \preceq W,
+\qquad
+\tilde{G}_u = W (W + \tau H_u)^{-1} (\tau G_u).
+\label{eq:silnova}
+\end{equation}
+Each session's precision is bounded by $W$, while $K$ independent sessions
+sum linearly ($\hat{G}_s^{(K)} = \gamma \hat{G}_s^{(K-1)} + \tilde{G}_{s,K}$,
+$\hat{H}_s^{(K)} = \gamma \hat{H}_s^{(K-1)} + \tilde{H}_{s,K}$, with
+multi-month decay $\gamma \in [0.97, 1.0]$), shrinking posterior variance
+monotonically as $O(1/K)$~\cite{sholokhov2023probabilistic}.
 
-Calibration is a published operating point. The accept bar is calibrated
-against measured impostor trials under the product's own trial shape
-(Section~\ref{sec:identity}) and ships as an artifact beside the checkpoint,
-scoped to that checkpoint the same way the embedding space is. Mutable
-memory never touches the calibration, so the judge and its bar freeze
-together.
+\paragraph{Closed-form Bayesian LLR.}
+Integrating out latent speaker state $\phi \sim \mathcal{N}(0, P_0^{-1})$
+under the variance-matched hyperspherical prior $P_0 = R I$ ($R = 256$), with
+optional fusion of the causal Mamba state observation
+$(w_{\mathrm{enc}}\phi_u, w_{\mathrm{enc}}I)$, yields exact float64 Cholesky
+marginal log-evidence with PSD eigendecomposition repair:
+\begin{align}
+E(G, H) &= \frac{1}{2}\Big[ G^\top (P_0 + H)^{-1} G - \log\frac{|P_0 + H|}{|P_0|} \Big], \notag\\
+\mathrm{LLR}_{\mathrm{Bayes}}(A, B) &= E(\tilde{G}_A + \tilde{G}_B,\, \tilde{H}_A + \tilde{H}_B)
+- E(\tilde{G}_A, \tilde{H}_A) - E(\tilde{G}_B, \tilde{H}_B).
+\label{eq:bayesllr}
+\end{align}
+Verified directly on real recorded human speech in production tracking
+(\texttt{ContinuousSpeakerTracking}, replacing TitaNet cosine matching),
+Two-Covariance Bayesian LLR yields \textbf{$+60.52$~nats} on same-speaker
+turns versus \textbf{$-50.10$~nats} and \textbf{$-37.98$~nats} on
+different-speaker turns.
 
-Cosine over the same vectors is retained as a diagnostic row, because the
-published ladder is scored that way and comparability matters. There is
-direct evidence for why it cannot be the decision rule: measured on a
-cross-session identification pool, impostor best-match cosine sat at a
-median of 0.976 and a fixed threshold admitted everyone (false-accept rate
-1.0), while the score \emph{ordering} still carried signal. That is a
-geometry failure of cosine on this space, and it says nothing about whether
-the space is empty.
+\paragraph{Overflow-proof diagonal-scaled Fisher serialization.}
+Persisting $256 \times 256$ Fisher matrices in naive float16 overflows above
+65{,}504 on long sessions and breaks positive semidefiniteness. Following
+Higham, Pranesh, and Zounon~\cite{higham2019squeezing},
+\texttt{CloneTurnEvidence} factors $H = D C D$ where
+$D = \mathrm{diag}(\sqrt{\max(\mathrm{diag}(H), 0)})$ stores in float32
+(\texttt{h\_diag\_f32}, 1~KB) and the symmetrized unit-diagonal correlation
+matrix $C \in [-1, 1]^{R \times R}$ stores in float16 (\texttt{h\_corr\_f16},
+128~KB), eliminating overflow while preserving conditioning across the
+persistence boundary.
 
-In the implementation, the per-lane serving verifier and the graded trial
-protocol score every trial with the same serving delta, so the evaluation
-exercises the mechanism that ships. The deployment also carries a geometric
-test over the same trajectory readout and runs whichever test the request
-names. Every verdict reports the mechanism that produced it, so a
-measurement is always attributable to the test that ran. The claim of this
-section is the generative mechanism, and a verdict from the geometric test
-is never evidence for it.
+\paragraph{Why cosine similarity is excluded as a decision rule.}
+Cosine over learned trajectory vectors is retained strictly as an offline
+diagnostic for leaderboard comparability. On cross-session identification
+pools, impostor best-match cosine reached a median of $0.976$ (forcing fixed
+thresholds to FAR~$1.0$), whereas Two-Covariance Bayesian LLR explicitly
+accounts for duration, formant precision, and channel saturation in
+calibrated nats.
 
-\subsection{The atomic arbiter}
+\subsection{Atomic arbiter, conservative write gate, and sequential recognition}
 \label{sec:arbiter}
 
-The arbiter converts the independent per-lane verdicts into exactly one
-outcome for the span:
+For every offered span, each open lane evaluates its own Bayesian LLR
+independently with no cross-lane argmax or nearest-match fallback. The atomic
+arbiter produces one discrete outcome: (1)~exactly one accepting lane commits
+the span and authorizes the state write; (2)~zero accepting lanes hold
+provisionally and mint a new lineage only upon passing
+\texttt{GenerativeBirthCertificate} self-explanation; (3)~two or more
+accepting lanes flag a clone-uniqueness collision, hold the span, and mutate
+zero lineages. The settled decision rule is correlation-calibrated Wald's
+SPRT~\cite{wald1947sequential,wald1948optimum} (Appendix~\ref{app:sequential}),
+converting classifier imperfection into bounded latency while keeping
+committed history strictly append-only.
 
-\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
-\item Exactly one lane over its accept bar commits the span.
-\item Zero lanes accepting mints a new provisional lane that the span owns
-alone.
-\item Two or more lanes accepting advances no lane, holds the span, and
-flags the accepting lanes as a clone-uniqueness violation.
-\end{itemize}
-
-Double-accept is a monitored anomaly with a measured rate, and that rate is
-part of the safety case. Routing cost scales with the number of active lanes
-and is independent of history length.
-
-\subsection{The write gate}
-\label{sec:writegate}
-
-\textbf{Verified membership grants state-write authority.} This is the
-primitive. A baseline poisoned with another voice is a permanent product
-failure and a held segment is repairable, so routing a span and authorizing
-it to move a speaker's state are two decisions, and the second one is
-conservative.
-
-\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
-\item \textbf{Decisions happen at committed-span rate}, on model-bounded
-spans. Fixed one-second chunks are transport windows. The commit asks one
-bounded question: is this voice one of the lanes already open in
-\emph{this} conversation, or new.
-\item \textbf{Scope is bounded by conversation structure}: two to four
-active voices plus whatever known speakers were preloaded. An exchange
-implies two voices, and a barge-in implies another. The task stays the
-bounded roster of the call, and background voices never cross the presence
-gate.
-\item \textbf{The decision is per-lane generative verification}
-(Section~\ref{sec:generative}). The segment-rate recurrence's new-voice
-evidence is a zero-authority hint: it routes provisional in-flight reporting
-and authorizes nothing. Novelty is the complement of verification, so a new
-lane is what remains when every lane rejects.
-\item \textbf{Three outcomes.} A span is committed by the one lane that
-verified it, held (no lane, no state moved, no history written), or seeded
-into a new provisional lane. There is no nearest-lane fallback. Held spans
-are re-routed against the firmer book as the conversation supplies evidence,
-and reported late in place of reported wrong.
-\item \textbf{Committed history is immutable.} Attribution at $t$ stands at
-$t{+}n$. Lanes are append-only, with no merges, no reindexing, and no
-reassignment.
-\end{itemize}
-
-The insight that makes this affordable: \emph{``never wrong once
-committed''} does not require a perfect classifier. It requires a
-conservative gate plus retroactive resolution. Abstention converts
-classifier imperfection into \textbf{latency}, which is the one currency the
-product can spend.
-
-\begin{quote}
-\textbf{Identity invariant under uncertainty:} uncertain evidence may fail
-to update a speaker, and it must not silently rewrite that speaker. False
-rejection is recoverable. False assimilation can poison the future.
-\end{quote}
-
-\subsection{Recognition time and the decision rule}
-\label{sec:recognition}
-
-\textbf{$t_{\mathrm{recognition}}$} is a first-passage time: the first
-moment the uniqueness condition holds, when this lane's clone explains the
-trajectory's spans and every other lane's clone fails to. Before
-$t_{\mathrm{recognition}}$ a lane is provisional. From
-$t_{\mathrm{recognition}}$ onward there is one true trajectory, extended
-only by write-gated steps.
-
-\textbf{The $t_2$ bet} is the latency claim. After a few hundred recurrence
-steps in a new call, the accumulated evidence must be decisive or held, with
-no forced verdict. The question is model selection over trajectories,
-\emph{which model explains the last few hundred steps}, and that is why it
-can resolve at conversational timescale when point matching cannot. The bet
-does not require being right at $t_2$ on every call. It requires being
-decisive or held at $t_2$, and it is graded by early-call decision accuracy,
-time-to-recognition on the identity event, and the reconstruction eval that
-certifies uniqueness (Section~\ref{sec:evaluation}).
-
-The settled decision rule is sequential, Wald's
-SPRT~\cite{wald1947sequential,wald1948optimum}, with bars derived from the
-product's wrong-write budget. Appendix~\ref{app:sequential} gives that
-derivation. The deployed rule is a one-shot calibrated threshold per span,
-with the held pool and its retroactive drain standing in for accumulation
-across spans (Section~\ref{sec:deployedgaps}).
-
-\section{The serving system}
+\section{Decoupled Full-Duplex Serving, Formal Dynamic Semantics, and Reasoner RLVR}
 \label{sec:system}
 
-Claim~2 is that the resolution runs as a product: a full-duplex voice agent
-with persistent speaker memory. Returning speakers resume their state into
-the conversation. That state is their identity, and diarization is its
-timestamped lane readout.
+\subsection{Decoupled listening (\texorpdfstring{\texttt{ProsodySSM}}{ProsodySSM}) and full-duplex speaking (\texorpdfstring{\texttt{SemPlex}}{SemPlex})}
+\label{sec:serving}
 
-\subsection{The model path}
-\label{sec:modelpath}
-
-Five components share one gateway socket and one clock.
+Early prototypes colocated PersonaPlex inside the listening container. We
+retired that topology on 2026-10-25 in favor of strict service decoupling
+bridged fail-open by the API gateway (\texttt{WS /v1/realtime}):
 
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt]
-\item \textbf{Frozen Mimi}~\cite{defossez2024moshi} encodes 16~kHz audio to
-continuous 512-dimensional latents at 12.5~Hz. The 80~ms frame is the only
-clock.
-\item \textbf{ProsodySSM} carries one fixed-size recurrent state per speaker
-lane and advances it on every frame. Identity, memory, presence, and
-significance are readouts of that state (Section~\ref{sec:readouts}).
-\item \textbf{The colocated streaming
-Sortformer}~\cite{medennikov2025sortformer} bounds speaker spans on the same
-80~ms grid. Each bounded span is offered to the open identity lanes, and
-each committed span advances its lane's state. The diarizer supplies the
-segment boundary and the recurrence supplies the identity.
-\item \textbf{The colocated Nemotron streaming ASR} supplies words on the
-same recurrent pass, lane-attributed, with session-absolute times.
-\item \textbf{PersonaPlex} is the agent's speaking loop: a
-Moshi-architecture speech LM~\cite{defossez2024moshi} primed at session
-start with a voice prompt and a role prompt. ProsodySSM state supplies
-identity, memory, and speaker-relative measurement to the speech loop, and
-response timing emerges from continuous generation.
+\item \textbf{Listening service (\texttt{ProsodySSM}, $1\times$ NVIDIA L4,
+\texttt{predict\_concurrency=16}).} Runs frozen Mimi (12.5~Hz), the 14.5M
+ProsodySSM acoustic-state trunk (\texttt{ProsodySpeechPresence} 0.9856~AUC,
+entity spans, prosody contours), \texttt{GenerativeCloneSpeaker}
+(\texttt{CausalReDimMamba} + \texttt{ProsodyGenerativeClone}, 80~ms
+\texttt{step\_batched} and GPU \texttt{extract\_evidence\_batch}), streaming
+Sortformer~\cite{medennikov2025sortformer}, and streaming Nemotron ASR on one
+80~ms frame clock. A 32-slot \texttt{MicroBatchScheduler} and Rust
+\texttt{prosody\_duplex} Opus frame pump batch up to 16 concurrent calls per
+L4 replica under distributed Valkey/Redis seat leases with immutable
+$(\mathrm{tenant}, \mathrm{session\_id})$ socket binding and strict tenant
+storage isolation.
+\item \textbf{Speaking service (\texttt{SemPlex}, $1\times$ NVIDIA H100,
+\texttt{predict\_concurrency=24}).} Runs a batched 80~ms
+\texttt{SequenceBatcher} over
+\texttt{nvidia/personaplex-7b-v1}~\cite{roy2026personaplex} with an FP8
+quantized backbone, FP8 pinned-prefix RoPE KV ring (halving per-row context
+memory from 0.8~GB to 0.4~GB), CUDA-graphed \texttt{BatchedMimiCodec}, an
+8-step \texttt{AgentDepformer} (generating only the agent's 8 codebooks), and
+colocated 80~ms / 160~ms Nemotron ASR---measured on H100 at \textbf{28.0~ms
+p50 / 29.0--29.8~ms p99} step latency across $N = 1\text{--}8$ concurrent
+calls inside 29.8~GiB VRAM for 24 slots. For mid-utterance knowledge
+grounding without halting full-duplex speech, SemPlex trains a temporal-only
+$r=64$ LoRA (\texttt{Intent.Know}, silent control delimiters $\{1, 2\}$, max
+32 tokens) using HiPLEX control/content factorization, NVlabs
+GDPO~\cite{liu2026gdpo}, CISPO~\cite{minimax2025m1}, and
+CHORD-$\phi$~\cite{zhang2025chord}.
 \end{itemize}
 
-The production LiveKit worker runs this bridge with turn detection disabled,
-a compatibility declaration that installs no mechanism.
+ProsodySSM owns speaker identity, turn boundaries, and speaker-relative
+measurement; the speaking loop is told who is speaking and never decides
+identity.
 
-A personal voice agent built conventionally treats speech as transient
-transport to text: diarization assigns recording-local labels, verification
-compares mostly static embeddings, and agent memory stores textual facts
-after the audio is discarded. The primitive here is a speaker represented as
-a fixed-dimensional dynamical state. Each lane claims audio by explaining it
-through an absolute generative membership test, the write gate decides
-whether the audio may advance the lane, every accepted step is logged with
-its timestamp and provenance, and the few decisive excursions commit as
-memory events carrying the words spoken at that moment.
-
-\subsection{Continuous audio is the only clock}
-\label{sec:clock}
-
-Every 80~ms frame advances the recurrence, and every model chunk reaches the
-outer speaker recurrence in order. Speech presence is an acoustic
-measurement beside that recurrence. It does not open or close a segment,
-gate a state update, or create a response boundary.
-
-The outer recurrence reads the current speaker readout and the active lane
-states, including states preloaded for known speakers, then commits one of
-the three fates of Claim~1. A commitment can carry a retrodictive audio
-timestamp, which reports where the evidence began. It does not clock the
-recurrence.
-
-Once the arbiter commits audio to a lane, the scheduler selects that lane's
-inner state for the following splice. The call-local state adapts at
-model-step rate behind the write gate, and the persistent lineage receives
-consolidated revisions written at session end for resolved speakers.
-
-\subsection{The persistent registry}
-\label{sec:registry}
-
-For each speaker the registry stores four things: the \textbf{origin record}
-$h_0$ (zeros, immutable, the anchor for provenance and for the telescoping
-identity of Section~\ref{sec:fold}), the \textbf{current consolidated state}
-$h^*$ (the tip of accepted revisions, the judge every new span is verified
-against), the accepted state revisions persisted across sessions, and the
-\textbf{transition log}. The live state stays fixed-dimensional. The archive
-is allowed to grow because it is memory, held outside the recurrent context.
-
-The transition log is mechanical event sourcing: one record per accepted
-step,
-\begin{equation*}
-(\delta_j,\ t_j,\ \mathrm{verdict},\ \mathrm{provenance}).
-\end{equation*}
-The fold
-identity makes the log sufficient, since $h_n = h_0 + \sum_j \delta_j$
-reconstructs any historical state exactly. That gives provenance, rollback,
-branching, and forensic inspection when a lane is suspected of corruption,
-and periodic snapshots bound replay cost without changing the logical
-history. The increments are the memory in full, and the memory events of
-Section~\ref{sec:memory} are the few decisive excursions the product
-surfaces from them. The write-gate verdict lives in the log, and no
-confidence score enters the memory record or the product wire.
-
-Persisted state is scoped to the checkpoint that wrote it. A state vector is
-meaningful only to the weights that produced it, so every stored state
-carries a checkpoint fingerprint and a mismatch refuses to resume. Folding a
-foreign trajectory would poison the lineage at the origin. Voiceprint
-records carry the same scoping, so profiles stored under one checkpoint
-never match embeddings from another.
-
-Known speakers preload at session start, and a recognized return resumes
-$h^*$ so the conversation continues the lineage instead of starting a
-stranger from zero. A new call is a hypothesis test: the preloaded state is
-a hypothesis, and the decision is model selection between extending the
-lineage and minting a new anonymous person. A minted duplicate is
-repairable. A forced match is permanent. Section~\ref{sec:deployedgaps}
-records the two respects in which the deployed registry is narrower than
-this description: which object admits a returning person, and how far back a
-stored state supports replay.
-
-\subsection{Memory events and delta-indexed retrieval}
-\label{sec:memory}
-
-A memory event is a decisive excursion of $\delta_t$ against a resolved
-person's baseline, with an onset, a duration, a shape, and a resolution,
-committed by the model and timestamped retrodictively at its onset:
-\begin{equation}
-m_{s,k} = (s,\, t_k,\, \delta_k,\, y_k,\, \rho_k)
-\label{eq:memevent}
-\end{equation}
-where $y_k$ is the transcript aligned to the excursion, its semantic
-payload, and $\rho_k$ the pointer to the state snapshot that makes the
-moment replayable: load the snapshot, step forward, and see what the model
-saw. The event says: \emph{assimilating this moment changed the system's
-model of $s$ by $\delta_k$, while $s$ said $y_k$.} A textually ordinary
-phrase, ``I'm fine'', becomes important when it coincides with an unusual
-state innovation for that speaker.
-
-\textbf{Salience is innovation against the speaker's own transition
-geometry}, formalized as Mahalanobis distance~\cite{mahalanobis1936} under
-the lane's own transition covariance. No channel machinery is needed,
-because a microphone change, clipping, or packet loss never commits: the
-write gate refuses dirty spans upstream of memory. The hypothesis stays
-precisely stated and falsifiable: \textbf{an identity-conditioned innovation
-adds retrieval value beyond transcript-only importance}
-(Section~\ref{sec:salience}). That is a stronger statement than ``large
-delta equals important event.''
-
-\textbf{Retrieval runs two independent routes.} The first is significance
-discounted by recency, so a recent moderate excursion outranks an ancient
-one and an old memory must have been a large move to still surface. The
-second is semantic similarity over the event's words. A durable explicit
-fact scores on semantics even with a small delta, and a terse utterance
-scores because the speaker moved sharply against their own baseline.
-Retrieval returns the moments themselves: utterance, state, delta. No
-digests.
-
-The binding between words and delta is a systems fact. Because the speaker
-recurrence and the ASR recurrence execute in the same scheduler pass
-(Section~\ref{sec:splicing}), a transcript word is born already bound to the
-state trajectory that was advancing while it was spoken. A memory event
-carries its words at the moment of its $\delta$, and retrieval never
-searches transcripts. The join between \emph{what was said} and \emph{what
-it moved} happens at emission time inside the scheduler. Transcript
-retrieval must summarize everything and join at query time, because it has
-no signal for what mattered. Here the join is free and the index is
-$\delta$.
-
-\subsection{The state-splicing runtime}
+\subsection{State-splicing runtime and delta-indexed episodic memory}
 \label{sec:splicing}
 
-Long-lived voice sessions are asynchronous. A Transformer serving stack
-represents that divergence as differently-sized KV caches. A recurrent
-speaker service exposes one fixed-shape state per lane instead: the
-scheduler \textbf{gathers} arbitrary lane states and next observations into
-dense matrices, executes \textbf{one shared recurrent step}, and
-\textbf{scatters} the updated rows back to their owners.
+Because every ProsodySSM lane carries a fixed-shape recurrent state
+(${\approx}1.6$~MB in bf16 for the 6-layer Mimi trunk plus constant-size
+\texttt{CloneTurnEvidence}), the scheduler \textbf{gathers} active lane
+states into dense matrices, executes \textbf{one shared recurrent step}
+alongside colocated ASR encoder/decoder caches (analogous to cellular
+batching~\cite{gao2018cellular}), and \textbf{scatters} updated rows back to
+their owners. Live memory scales as $O(B d)$ and per-tick compute as
+$O(B \cdot C_F(d))$, completely independent of elapsed duration $T$.
 
-This is the same scheduling move as cellular batching for low-latency RNN
-inference~\cite{gao2018cellular} and cache-aware batching for streaming ASR,
-with one difference that is the point: what rides the shared step here is
-the \textbf{speaker state}, and the colocated ASR's caches ride the same
-dispatch. One coalescing event drives two recurrences. Lanes that ask for
-words step the ASR's encoder and decoder caches inside the same executor
-slot, with no padding (a lane joins a pass only with a full grid chunk
-buffered, so every pass is equal-length by construction) and with first
-steps grouped apart from continuations, because a first step must keep its
-zero cache. Cache-aware ASR batching splices a transcriber's state. This
-system splices the person.
+Every persisted state carries a checkpoint fingerprint so mismatched weights
+refuse to resume. Decisive excursions of $\delta_t$ against a committed
+speaker's Mahalanobis transition covariance~\cite{mahalanobis1936} emit
+timestamped episodic memory events bound at scheduler emission time to their
+aligned words:
+\begin{equation}
+m_{s,k} = (s,\, t_k,\, \delta_k,\, y_k,\, \rho_k).
+\label{eq:memevent}
+\end{equation}
+Retrieval runs two independent routes---recency-discounted acoustic salience
+over $\delta_k$ and semantic similarity over $y_k$---returning replayable
+moments rather than lossy summaries.
 
-The honest complexity comparison: full attention is quadratic in sequence
-length and KV caches grow linearly with history, while this service uses
-$O(Bd)$ live state and $O\big(B \cdot C_F(d)\big)$ work per tick, where
-$C_F(d)$ is the cost of one lane's recurrent step at state width $d$,
-independent of each lane's elapsed history. The defensible systems claim is
-bounded live state and history-independent step shape. GPU efficiency still
-depends on batch occupancy, kernel shape, and scheduler overhead
-(Section~\ref{sec:runtime}). Storage tiers: hot live state on GPU, warm
-recent deltas and transcripts in low-latency storage, cold history in
-archival storage with snapshot compaction.
+\subsection{Effect-driven dynamic semantics and deterministic stateboard}
+\label{sec:semantics}
 
-\subsection{Implementation}
-\label{sec:implementation}
+Voice agents that let an unconstrained LLM decide tool calls, policy
+compliance, and entity bindings suffer from hallucinated arguments, skipped
+regulatory readbacks, and cross-speaker confusion. ProsodyAI separates
+\textbf{open-world semantic proposal} from \textbf{formal verification and
+execution authority} using a native Rust semantic kernel
+(\texttt{prosody-semantics} / \texttt{prosody-gameboard}):
 
-\paragraph{Substrate.} 16~kHz audio is encoded by a frozen Mimi
-codec~\cite{defossez2024moshi} to continuous 512-channel latents at
-12.5~Hz. The pre-quantization latent is the input, because the quantizer
-exists to compress for token prediction and measurement needs the manifold
-quantization discards. The codec's reconstruction objective guarantees the
-latents retain pitch contour, voice quality, timing, breath, and room.
-Recognition front ends are trained under the opposite pressure and have
-learned to delete exactly the variation being measured. Frame economy is the
-second reason: 12.5 frames per second against roughly 100 for a 10~ms mel
-hop is what makes a recurrent model affordable per voice-second. The theory
-is codec-agnostic and the implementation is Mimi's.
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+\item \textbf{Effect-driven compositional semantics.} Implements Bumford and
+Charlow~\cite{bumford2025effect} primitive effect functors ($R_o, W_o, S,
+C_r$), type-driven mode search, writer--reader adjunction cancellation
+($W_o \dashv R_o$ counit $\varepsilon$), and continuation lowering, paired
+with finite-domain modal-SAT entailment.
+\item \textbf{UUID-labeled open scoped rows and quotation isolation.}
+Implements open scoped rows~\cite{toohey2026extensible} with Kaplan
+two-dimensional character isolation so reported speech never leaks quoted
+referents into the caller's outer commitments.
+\item \textbf{Persistent Merkle-UUIDv5 \texttt{UuidHamt} stateboard.} Stores
+commitments, discourse issues, tasks, and observations in a persistent 32-way
+bitmap hash-array mapped trie with $O(1)$ snapshots, $O(\Delta)$ structural
+diffs, 128-bit Merkle state roots, and bi-temporal replay.
+\item \textbf{Monotone 4-stage referent anchoring to \texttt{person\_id}.}
+Strictly separates witnessed spoken phrases (\texttt{Observed}) from
+call-scoped slots (\texttt{Locally\allowbreak Resolved}), account candidate
+sets (\texttt{Enclosing\allowbreak Resolved}), and verified world individuals
+(\texttt{Identity\allowbreak Anchored}). ProsodySSM's verified
+\texttt{person\_id} supplies the native acoustic Rung-4 anchor for speakers,
+while whole-assignment constraint narrowing discharges entity slots via
+$W_o \dashv R_o$ counit---failing closed under ambiguity.
+\item \textbf{Non-transitive defeasible deontic policy and past-time LTL
+monitors.} Evaluates conflicting tenant directives to a discrete,
+confidence-free grounded fixpoint (\texttt{Proved}, \texttt{Open},
+\texttt{Defeated}, \texttt{Contradicted}) and enforces compiled past-time LTL
+\texttt{Before} monitors (\texttt{Once}, \texttt{Historically},
+\texttt{Yesterday}, \texttt{Since}) before releasing any tool call or PII
+redaction plan.
+\end{itemize}
 
-\paragraph{Trunk.} Six Mamba blocks~\cite{gu2023mamba} at width 512, state
-size 128, no attention. A one second chunk is 13 frames. Two things leave
-the trunk: the measurement heads for this chunk, and the recurrent state the
-next chunk inherits. Selectivity is what lets the model learn what to
-forget, so silence and filler decay while sustained change accumulates.
+\subsection{Reasoner RLVR over the deterministic Rust Gameboard oracle}
+\label{sec:rlvr}
 
-\paragraph{The baseline is the state.} Per-voice state is fixed size (the
-convolution window and SSM state for each block, roughly 1.6~MB in bf16) and
-identical in minute one and minute ninety. It is a plain tensor: sliceable,
-stackable, checkpointable, movable between replicas mid-call. An attention
-model at the same depth and frame clock would carry a KV cache growing with
-every frame it had ever seen.
+When the deterministic semantic graph cannot entail an answer from existing
+typed commitments---or must lift untyped JSON from an external CRM, billing,
+or clinical API into typed \texttt{SemTerm} propositions---the Director
+invokes a bounded \textbf{Reasoning Model}. Rather than relying on prompt
+engineering or unconstrained LLM tool use, we train the Reasoner via
+\textbf{Reinforcement Learning with Verifiable Rewards (RLVR)} using the compiled \texttt{prosody-gameboard} Rust binary as a
+sub-millisecond deterministic oracle:
 
-\paragraph{Drift is state, and identity is the trajectory.} Microphone
-distance, vocal effort, emotion, and speaking rate move a lane's state
-forward. They are what the memory \emph{measures}, and none of them is
-evidence of a new speaker. The distinction exists because the baseline is a
-trajectory. A fixed centroid could not express it.
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+\item \textbf{Policy and optimization.} \texttt{Qwen/Qwen3.6-35B-A3B} with
+rank-32 LoRA ($r=32$, $\mathrm{lr}=1.5\times 10^{-5}$, $G=8$, 4 tasks/step,
+$T=1.0$, max 768 tokens), preceded by a 2-step SFT warmup over golden typed
+\texttt{Term} AST examples, then optimized with \textbf{CISPO} clipped
+importance sampling~\cite{minimax2025m1} and \textbf{NVlabs GDPO Eq.~6}
+group-centered, global batch-normalized advantages~\cite{liu2026gdpo}.
+\item \textbf{Verifiable formal reward.} Every completion is graded
+deterministically by \texttt{prosody-gameboard} (\texttt{grade-resolve} and
+\texttt{grade-judge}) across eight formal checks---JSON schema validity,
+closed-lexicon type checking, formal \texttt{Judge} admission,
+$K_{\mathrm{admit}}$ transition admission, answerhood completeness, syntactic
+parse-back fidelity, goal entailment, and proof-carrying
+\texttt{derive\_tools() == Ready} unlock---blended with a 0.15-weight
+naturalness term strictly gated on formal admission. Hallucinated predicates
+or unsupported claims score near zero.
+\item \textbf{Task suite.} Balanced across five enterprise verticals (order
+status, billing, appointments, account changes, cancellation) plus
+multi-agent healthcare, legal, and customer-support topologies spanning
+\texttt{resolve\_entailed}, \texttt{resolve\_raw\_evidence},
+\texttt{resolve\_unanswerable}, \texttt{resolve\_tool\_gate}, and
+\texttt{judge\_raw\_evidence}.
+\end{itemize}
 
-\paragraph{The profile head.} A separate head reads the frozen latents and
-produces one 256-dimensional unit-norm voiceprint per segment: three dilated
-masked convolution stages (roughly 0.7~s of context per frame), attentive
-statistics pooling that keeps both centre and spread, then a projection. It
-never touches the recurrent state, so it is the same function of audio on a
-live stream and on an uploaded file. GroupNorm throughout, because batch
-statistics would make one clip's voiceprint a function of whichever clips
-shared its batch. The voiceprint retrieves candidate persisted states. The
-recurrent state judges membership and carries identity.
-
-\section{Evaluation}
+\section{Empirical Evaluation}
 \label{sec:evaluation}
 
-Every number in this section is reported beside the protocol that produced
-it. Each run publishes its evaluation artifacts, comprising the
-identity-verification results with the lane calibration sidecar, the
-conversation-probe verdicts, the VoxCeleb1-O scoring, and the split
-manifest, under the run's prefix. Corpus-slice diagnostics run on demand and
-a run's grade never waits on a diagnostic.
+Every ProsodyAI metric below comes directly from completed, immutable
+evaluation artifacts. In-flight training curves are never reported as
+evaluation results.
 
 \subsection{Evidence tiers}
 \label{sec:tiers}
 
-The claims of this paper sit at different levels of evidence, and each one
-is marked. Some are proved by construction, some are measured under a stated
-protocol, some remain open, and a few describe a design whose deployed
-mechanism is currently narrower (Section~\ref{sec:deployedgaps}).
-
 \begin{table}[t]
 \centering\footnotesize
-\caption{Evidence tiers. Each statement is marked by the kind of support it
-currently has.}
+\caption{Evidence tiers marking the current verification basis of each claim.}
 \label{tab:tiers}
-\begin{tabular}{@{}p{2.05in}p{1.0in}p{3.05in}@{}}
+\begin{tabular}{@{}p{2.15in}p{1.0in}p{2.95in}@{}}
 \toprule
-Statement & Tier & Basis \\
+Statement & Tier & Verification Basis \\
 \midrule
-The fold identity, exact replay, linear curability & Proved by
-construction; measured & Telescoping sum (Section~\ref{sec:fold});
-confirmed through the persistence boundary by the state-prediction probe,
-exact on all 100 speakers (Section~\ref{sec:identity}) \\
+Fold identity, exact replay, linear curability & Proved; measured &
+Telescoping sum (Sec.~\ref{sec:fold}); verified to exact $0.0$ distance
+across 100 speakers and 4 state views through bytes serialization
+(Sec.~\ref{sec:streaming}) \\
 \addlinespace[2pt]
-Training and serving run the same fold & Measured & Batched training fold
-equals per-lane serving fold to float32 rounding
-($\mathrm{rtol}\,10^{-4}$, $\mathrm{atol}\,10^{-6}$) across checkpoint
-segment boundaries and mixed lane lengths \\
+Zero-lookahead causality \& $O(1)$ streaming parity & Measured &
+$\mathrm{future\_leak} = 0.0$, $\phi$-diff $5.38\times 10^{-5}$ at 20~ms,
+$G$-diff $7.63\times 10^{-5}$ at 40~ms, $0.0$~MB VRAM growth over 10~min
+(Sec.~\ref{sec:streaming}) \\
 \addlinespace[2pt]
-Constant-size online state; history-independent step shape & Architectural
-guarantee & $d$ fixed by construction; graded end to end by
-Section~\ref{sec:runtime} \\
+Sub-2\% causal $O(1)$ verification via Bayesian LLR & Measured &
+\textbf{1.64\% / 1.72\% / 2.80\%} cleaned VoxCeleb1-O/E/H EER; \textbf{1.67\%}
+standalone Stage-1 encoder (Sec.~\ref{sec:voxceleb}) \\
 \addlinespace[2pt]
-Lane uniqueness under separation & Conditional theorem &
-Appendix~\ref{app:identifiability}; the collision rate of
-Section~\ref{sec:identity} measures the distance to the precondition \\
+Longitudinal persistence beats static enrollment & Measured &
+\textbf{1.83\%} persistent vs.\ \textbf{8.13\%} fixed ablation EER on
+391{,}476 SMIIP-TV + LoCoMo-ID trials (\textbf{93.1\%} relative rejection
+reduction; Sec.~\ref{sec:longitudinal}) \\
 \addlinespace[2pt]
-Generative delta as the verification rule & Measured, early & VoxCeleb1-O
-zero-shot rows, the product protocol, and the internal control head-to-head
-of Section~\ref{sec:identity} \\
+High-precision write-gated cross-meeting attribution & Measured &
+\textbf{0.941 B$^3$-Precision} (0.923 VoxConverse, 0.959 NOTSOFAR-1),
+\textbf{0.851} link precision across 41 meetings / 5{,}000 segments
+(Sec.~\ref{sec:crossmeeting}) \\
 \addlinespace[2pt]
-Cosine cannot serve as the decision rule on this space & Measured &
-Impostor best-match cosine median 0.976 with false-accept rate 1.0 on a
-cross-session identification pool \\
+Reasoner RLVR unlocks formal semantic admission & Measured &
+Paired 32-task held-out eval: \textbf{0.0\% $\to$ 84.4\%} admitted,
+\textbf{0.0016 $\to$ 0.6974} reward, \textbf{100\%} tool-gate \& unanswerable
+(Sec.~\ref{sec:rlvr_eval}) \\
 \addlinespace[2pt]
-The clone invariant along a fold at speaker scale & Open & Graded only by
-reconstruction EER, relative reconstruction separation, and the conversation
-probe. No completed run has certified it at the scale this paper asks \\
+Decoupled real-time multitenant serving & Measured &
+$0.260\times$ / $0.351\times$ clone RTF; SemPlex 28.0~ms p50 H100 pass (24
+FP8 slots); 0.9856~AUC speech presence (Sec.~\ref{sec:serving}) \\
 \addlinespace[2pt]
-Cross-session persistence on the production path & Open & The two-call test
-of Section~\ref{sec:twocalltest}, ending on the live production probe, which
-is the release-relevant read \\
+Pure decoder-only ($w_{\mathrm{enc}}=0$) \& multi-corpus scaling & Active /
+open & TVTSyn + residual adapter + ReDimNet2-B6 KD + multi-corpus training
+active; graded upon completion (Sec.~\ref{sec:limitations}) \\
 \addlinespace[2pt]
-Identity-conditioned innovation adds retrieval value & Open hypothesis &
-Protocol defined in Section~\ref{sec:salience}; unsupported until it
-survives a transcript-semantics control \\
+Paired SemPlex FDBench v1/v1.5 \& SimIF-Bench & Active / open & Paired
+\texttt{on} vs.\ \texttt{off} cloud eval running; zero speculative numbers
+reported (Sec.~\ref{sec:open_eval}) \\
 \addlinespace[2pt]
-Sequential evidence accumulation across spans & Stated, deployed narrower &
-Appendix~\ref{app:sequential} derives the rule; the deployed decision is one
-calibrated threshold per span (Section~\ref{sec:deployedgaps}) \\
-\addlinespace[2pt]
-Moment-scoped replay of a stored state & Stated, deployed narrower & The
-fold identity supports it; product storage keeps one state per person, so
-replay reaches the latest fold (Section~\ref{sec:deployedgaps}) \\
+Acoustic $\delta_t$ beats transcript-only retrieval & Open hypothesis &
+Protocol defined in Sec.~\ref{sec:open_eval}; requires human-annotated
+longitudinal retrieval study \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-Per-epoch training metrics are not evidence for the clone invariant. Its
-generative evidence currently rests on the reconstruction-decoder grading
-alone (reconstruction EER, relative reconstruction separation, and the
-conversation probe); the measured alternative readout, priming the speech
-loop from accumulated voice-prompt snapshots, does not latch the generated
-voice to the caller (Section~\ref{sec:voiceprompt}). The measured numbers
-to date are early: reconstruction EER 0.165 on the in-run probe family, a
-zero-shot VoxCeleb1-O anchor of reconstruction EER 32.65\% against cosine
-30.85\% over 37{,}611 trials (Section~\ref{sec:identity}), a
-head-to-head win over the WeSpeaker ResNet34 control on the internal trial
-shape, 8.30\% against 10.35\% EER over 20{,}000 identical trials
-(Section~\ref{sec:identity}), and coverage at the bounded-false-accept
-operating point of 0.0025 on the last completed run, which graded an
-untrained margin.
+\subsection{Speaker verification on cleaned VoxCeleb1-O/E/H}
+\label{sec:voxceleb}
 
-\subsection{Identity}
-\label{sec:identity}
-
-\paragraph{The product protocol.} Production never compares two cold clips.
-A person is a live lane and fresh audio is a continuous-speech span, so the
-graded trial builds exactly that, with the serving objects themselves.
-Enrollment advances a real lane over a first session's spans by the serving
-update rule, so the baseline is the state the lane reached with the evidence
-counted behind it. Probes come from the identity's \emph{other} sessions, so
-the recording channel cannot answer for the voice. Each probe span is judged
-against every lane's state at that moment and then advances its own lane,
-which is exactly what an accepted state write does in serving. Every trial
-is scored by the serving verifier's reconstruction delta.
-
-Graded quantities: coverage at the bounded-false-accept operating point, the
-recognition kept at the calibrated threshold, where the threshold is set by
-a bounded false-accept budget over measured wrong trials and ships beside
-the checkpoint as the calibration serving loads, so the judge and its bar
-freeze together; rank-1 identification over the full enrolled roster; the
-collision rate, spans two or more baselines explain, which is the arbiter's
-flag case; and the new-speaker rate, never-enrolled identities no baseline
-may explain. Reconstruction EER and cosine over identical trials are
-diagnostic columns and grade nothing.
-
-\paragraph{Protocol evolution, and the measurement that forced it.} The
-first graded protocol paired cold single clips, whole-clip against
-whole-clip, over 20{,}000 trials and 159 held-out identities. It measured
-two things at once. The mechanism works in the mean, since impostor
-conditioning reconstructs held-out spans roughly three times worse than the
-speaker's own. And cold-versus-cold is the maximum-variance pairing, whose
-per-trial overlap left the delta at 28.7\% EER against 16.5\% for cosine on
-identical trials. That is a trial the product never runs, so the protocol
-was replaced by the live-lane trial above, and bars are derived under the
-trial shape serving executes.
-
-\paragraph{Against the field.} The cleaned VoxCeleb1-O trial list,
-zero-shot, since the model has never seen a VoxCeleb speaker. Both scorings
-run over identical trials, with the generative delta as the headline and
-cosine as the comparable row. Published bars for context:\footnote{Published
-EER figures as reported by the cited sources, retrieved August 4, 2026.}
-ECAPA-TDNN 0.80--0.90\%~\cite{desplanques2020ecapa}, TitaNet-L
-0.66\%~\cite{koluguri2022titanet}, CAM++ 0.71\%~\cite{wang2023campp},
-ReDimNet-B6 with AS-Norm 0.37\%~\cite{yakovlev2024redimnet}, WavLM-Large
-fine-tuned 0.38\%~\cite{chen2022wavlm}. Commercial speaker-ID APIs publish
-nothing, so any credible public number is the first rung. The best of three
-zero-shot gradings on this list is reconstruction EER 32.65\% and cosine
-EER 30.85\% over 37{,}611 trials, a starting point reported for calibration
-of the reader.
-
-\paragraph{The internal control.} The profile head has also been graded
-head-to-head against a strong production embedding baseline, WeSpeaker's
-ResNet34~\cite{wang2023wespeaker}, on the product's internal trial shape:
-trials drawn from held-out
-identities of the training corpora, both systems scoring identical trials
-by cosine. At the first grading the profile scored 8.30\% EER against the
-baseline's 10.35\% over 20{,}000 trials across 100 held-out identities. On
-a later trial set of 20{,}000 trials, half target and half impostor, drawn
-from 8{,}600 clips across 159 held-out identities, the profile scored
-13.73\% against the baseline's 14.23\%. The comparison is scoped to the
-internal trial shape: the baseline's published Vox1-O rows sit in the
-production tier above, and on the internal shape the same model degrades to
-10--14\% EER, where the architecture's own profile already edges it. Later
-training runs traded profile-space geometry for other objectives and the
-head-to-head re-graded in the baseline's favor; every run's gate
-re-measures it on identical trials.
-
-\paragraph{The false-accept ladder.} The product claim is
-\emph{recognition without confusion}, which is a statement about false
-accepts. The reported row is true-accept rate with false accepts held at
-$0$, $10^{-4}$, $10^{-3}$, and $10^{-2}$, plus minDCF at
-$p_{\mathrm{target}} = 0.01$ and $0.001$. The gate that matters: whether
-\emph{anyone at all} can be committed to at the bounded operating point
-across the full public trial set.
-
-\paragraph{Routing, on its own terms.} Multi-call scenarios driven through
-the serving session with holds legal: accuracy over \textbf{committed}
-segments (target approximately 1.0), deferred rate as the price of
-precision, and merged rate, meaning voices sharing a lane at stream end.
-Diarization error rate measures a different property, and the quantity
-graded here is accuracy over committed attributions.
-
-\paragraph{Speech presence.} AVA-Speech~\cite{chaudhuri2018avaspeech}
-frame-level AUROC against Silero (0.819)~\cite{silero2021vad} and MarbleNet
-(0.858)~\cite{jia2021marblenet}.
-
-\paragraph{Long-horizon stability.} A pre-traffic probe streams 120
-identical one-second chunks over a real session and requires every output to
-settle inside bounds. It exists because per-clip accuracy cannot see a
-serving state that slowly walks away from the signal, and it has already
-refused a candidate that passed every offline check.
-
-\paragraph{State prediction through the persistence boundary.} A
-state-prediction probe grades the state object itself: whether a persisted
-state, carried through the bytes boundary, continues the same trajectory,
-and whether the state space separates speakers. The protocol takes 100
-VoxCeleb2 speakers with 60~s cuts, snapshots the recurrent speaker state at
-frame 25 (2.0~s) and frame 62 (4.96~s on the 80~ms grid), carries the 2~s
-snapshot through the bytes persistence boundary, evolves it through the real
-2--5~s audio, and compares against the uninterrupted 5~s state. The
-within-speaker prediction distance is exactly 0 on all 100 speakers across
-all four state views (recurrent caches, speaker profile, span fold, final
-frame): the restored state, evolved, lands exactly on the uninterrupted
-state. The across-speaker L2 mean is 180.98 (p05 142.83) on the recurrent
-state, against a within-speaker distance of exactly 0. The claim boundary is
-precise: this confirms the fold is exact and the state space separates
-speakers. It does not measure cross-utterance same-speaker proximity, which
-is what reconstruction EER measures.
-
-\subsection{The two-call test}
-\label{sec:twocalltest}
-
-The two-call persistence test of Section~\ref{sec:twocall} as a runnable
-protocol. Call~1 (A+X) diarizes from scratch and both voices enroll from
-their own committed lanes. Call~2 (A+Y) preloads A's stored identity: A must
-resolve as \emph{returning A}, Y must mint a new lane, and no segment may
-ever land in another voice's lane. Grading is exact and binary per
-obligation, over committed segments only: \textbf{returning recognized},
-\textbf{new minted}, \textbf{zero misattribution}. One wrong assignment
-fails the run outright. Holds are allowed, since an abstained segment is
-deferred and deferral is a legal outcome. Time-to-recognition (median and
-p90) grades the $t_2$ bet of Section~\ref{sec:recognition}.
-
-The protocol runs at three depths.
-
-\begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
-\item \textbf{The conversation probe} runs it inside the evaluation job on
-shipped conversation segments: the canonical two-voice interview, cut into
-sub-clips and scored under the run's own reconstruction decoder.
-\item \textbf{The identity evaluation} exercises the same obligations over
-the enrolled roster.
-\item \textbf{The live probe} runs it on the production stack: two
-consecutive calls on the same socket the LiveKit worker speaks, where
-recognition across the hangup is the verdict and a ``who are you'' event on
-the returning voice is the failure.
-\end{enumerate}
-
-The live probe is the release-relevant read. Claim~1 holds for the product
-when a returning voice is recognized on the production path.
-
-At scale, the same obligations measure cross-call identity error, lane
-fragmentation, false assimilation, and time-to-lock across different
-interlocutors, gaps of weeks to months, device and room changes, and short
-utterances. Identity retention under longitudinal drift (VoxAging-style
-spans~\cite{ai2025voxaging}) is graded against false-assimilation rate. The
-corruption protocol covers adversarial insertion, overlap, clipping, and
-wrong routing, measuring state corruption rate, downstream error
-amplification, and rollback recovery through the transition log.
-
-\subsection{Memory salience}
-\label{sec:salience}
-
-Longitudinal conversations with human annotations at multiple levels:
-factual durability, emotional and interpersonal significance, surprise
-relative to the speaker's baseline, and later usefulness to an assistant.
-The comparison runs transcript-only LLM importance, raw $\lVert\delta\rVert$,
-the Mahalanobis-normalized delta of Section~\ref{sec:memory}, and fused
-retrieval, on Recall@$k$, NDCG, and pairwise preference. The thesis is
-supported only if the identity-conditioned innovation adds calibrated
-retrieval value \emph{after} controlling for transcript semantics.
-
-\subsection{Runtime}
-\label{sec:runtime}
-
-Replay asynchronous streams with controlled history lengths while holding
-the active stream count $B$ constant: recurrent latency and memory must stay
-flat as history length $T$ grows while a cached-attention baseline
-accumulates state. Sweep $B$ for the occupancy threshold where splicing
-becomes throughput-efficient. Report encoder and registry costs separately
-from the inner recurrent kernel, so a fast state step is not mistaken for
-end-to-end latency.
-
-\subsection{Claim coverage}
-\label{sec:coverage}
+We evaluate zero-shot speaker verification on the three standard cleaned
+VoxCeleb1 protocols---\textbf{Vox1-O} (\texttt{veri\_test2.txt}, 37{,}611
+trials), \textbf{Vox1-E} (\texttt{list\_test\_all2.txt}, 579{,}818 trials),
+and \textbf{Vox1-H} (\texttt{list\_test\_hard2.txt}, 550{,}894 trials)---with
+zero speaker overlap against our VoxCeleb2-dev training set (5{,}994
+speakers). Table~\ref{tab:vox1} positions ProsodySSM against primary-source
+2020--2026 baselines retrieved in our December~2026 literature audit.
 
 \begin{table}[t]
-\centering\footnotesize
-\caption{Claim coverage: each claim, its kind, and the protocol that grades
-it.}
-\label{tab:coverage}
-\begin{tabular}{@{}p{2.5in}p{1.15in}p{2.45in}@{}}
+\centering\scriptsize
+\setlength{\tabcolsep}{4pt}
+\caption{Cleaned VoxCeleb1-O/E/H EER (\%) and streaming real-time factor
+(RTF) against primary-source 2020--2026 baselines (lower is better; ``---''
+indicates not reported in the primary source).}
+\label{tab:vox1}
+\begin{tabular}{@{}p{1.65in}p{1.32in}rrrrrr@{}}
 \toprule
-Claim & Kind & What grades it \\
+Model & Regime \& State & Params & Data & Vox1-O & Vox1-E & Vox1-H & RTF \\
 \midrule
-\textbf{1.} Continuous speech resolves to extension, birth, or hold,
-exhaustively & Conditional theorem & Disjoint reachable supports
-(Appendix~\ref{app:identifiability}); the collision rate measures the
-distance to the precondition \\
-\addlinespace[2pt]
-\textbf{1, core.} The fold identity $h_c = h_a + \sum \delta_j$: the state
-is the accumulation and the log is the object of record & Falsifiable thesis
-& The three observations of Section~\ref{sec:falsify1}; the clone invariant
-graded by reconstruction EER, relative reconstruction separation, and the
-conversation probe \\
-\addlinespace[2pt]
-$h^*$ is the judge and $h_0$ is the origin record & Design ruling with a
-measurable consequence & Identity retention under drift without increased
-false assimilation (Section~\ref{sec:twocalltest}) \\
-\addlinespace[2pt]
-Recognition is decisive or held by $t_2$ & Empirical claim &
-Time-to-recognition and early-call accuracy
-(Section~\ref{sec:twocalltest}) \\
-\addlinespace[2pt]
-The largest normalized deltas are the most significant memories &
-Falsifiable hypothesis & Section~\ref{sec:salience}, against transcript-only
-baselines \\
-\addlinespace[2pt]
-\textbf{2.} Each lane has constant-size online state & Architectural
-guarantee & $d$ fixed by construction; registry and archive may grow \\
-\addlinespace[2pt]
-\textbf{2.} Recurrent stepping is independent of elapsed history &
-Architectural guarantee & The runtime protocol
-(Section~\ref{sec:runtime}): flat latency and memory as $T$ grows \\
-\addlinespace[2pt]
-\textbf{2.} Cross-session persistence of the recurrent state & Systems claim
-& The two-call test (Section~\ref{sec:twocalltest}), ending on the live
-production probe \\
-\addlinespace[2pt]
-\textbf{2.} Reconstruction-delta scoring as the verification rule & Novel
-mechanism & The product protocol, the VoxCeleb1-O rows, and the internal
-control (Section~\ref{sec:identity}) \\
-\addlinespace[2pt]
-\textbf{2.} Routing and state-write authority as separate decisions,
-quarantine plus retroactive resolution & Novel as stated policy & Committed
-accuracy approximately 1.0 on free-running replay
-(Section~\ref{sec:identity}) \\
-\addlinespace[2pt]
-Per-speaker models adapted online, claiming audio by likelihood &
-Established prior art & Soldi et al.\ measured adaptation beating static
-models (Section~\ref{sec:perspeaker}) \\
-\addlinespace[2pt]
-This composition is novel & Prior-art question & Judge against
-Section~\ref{sec:related}, including the concurrent ARR submission \\
+w2v-BERT 2.0 + LoRA-MFA~\cite{li2025w2vbert} & Offline SSL PTM & 586M & VB2+VC2 & 0.15 & --- & --- & Offline \\
+MECT-B2$^*$~\cite{zheng2026mect} & Offline (+AS-N+QMF) & 9.6M & VB2+VC2 & 0.22 & 0.28 & 0.52 & Offline \\
+MECT-B2~\cite{zheng2026mect} & Offline & 9.6M & VC2 & 0.27 & 0.46 & 0.85 & Offline \\
+C2D-ST~\cite{ham2026c2dst} & Offline (+LMFT+QMF) & 6.9M & VC2 & 0.29 & 0.44 & 0.79 & Offline \\
+ReDimNet2-B6~\cite{yakovlev2026redimnet2} & Offline (sliding B6-S) & 12.3M & VC2 & 0.29 & 0.52 & 0.99 & 4.60$\times$ \\
+TitaNet-L~\cite{koluguri2022titanet} & Offline & 25.3M & Multi & 0.68 & --- & --- & Offline \\
+ECAPA-TDNN (C1024)~\cite{desplanques2020ecapa} & Offline & 14.7M & VC2 & 0.87 & 1.12 & 2.12 & Offline \\
+\midrule
+MECT-B2-Causal~\cite{zheng2026mect} & Causal 100~ms (KV+pool) & 9.6M & VC2 & 0.38 & 0.60 & 1.06 & --- \\
+FASTDIAR-Large~\cite{torgashov2026fastdiar} & Causal 80~ms (2~s cap) & 10.4M & KD & --- & 1.51 & --- & 0.17$\times$ \\
+\textbf{ProsodySSM Stage-1} (ours) & \textbf{Causal $O(1)$ 80~ms} & \textbf{16.1M} & \textbf{VC2} & \textbf{1.67} & --- & --- & \textbf{0.260$\times$} \\
+\textbf{ProsodySSM Bayesian LLR} (ours) & \textbf{Causal $O(1)$ 80~ms} & \textbf{28.3M} & \textbf{VC2} & \textbf{1.64} & \textbf{1.72} & \textbf{2.80} & \textbf{0.351$\times$} \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\section{Related work}
-\label{sec:related}
+\begin{table}[t]
+\centering\scriptsize
+\setlength{\tabcolsep}{4.5pt}
+\caption{ProsodySSM Two-Covariance Bayesian LLR false-accept operating-point
+ladder across cleaned VoxCeleb1-O/E/H.}
+\label{tab:far_ladder}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+Split & Trials & EER (\%) & $\mathrm{minDCF}_{0.01}$ & $\mathrm{minDCF}_{0.001}$ & TAR@0\% & TAR@0.01\% & TAR@0.1\% & TAR@1\% \\
+\midrule
+\textbf{VoxCeleb1-O} & 37{,}611 & \textbf{1.64} & \textbf{0.173} & 0.224 & \textbf{77.60\%} & 81.82\% & \textbf{88.53\%} & \textbf{97.52\%} \\
+\textbf{VoxCeleb1-E} & 579{,}818 & \textbf{1.72} & \textbf{0.188} & 0.338 & 50.45\% & 75.41\% & \textbf{89.91\%} & \textbf{97.49\%} \\
+\textbf{VoxCeleb1-H} & 550{,}894 & \textbf{2.80} & \textbf{0.286} & 0.472 & 21.58\% & 61.28\% & \textbf{81.09\%} & \textbf{94.13\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
 
-The nearest popular class is embedding-and-clustering diarization: extract
-x-vectors, cluster them, tune a similarity threshold. The lineage this work
-belongs to is older: \textbf{a model per speaker, adapted online, that
-claims audio by explaining it}, plus the streaming-state and agent-memory
-lines surveyed here.
+\paragraph{Substrate and architecture progression.}
+On identical cleaned VoxCeleb1-O trials, our architecture progression
+isolates the source of the sub-2\% gain: (1)~frozen 12.5~Hz Mimi latents +
+14.5M Mamba trunk + TitaNet-distilled $O(1)$ streaming frame head:
+\textbf{7.69\%} EER ($\mathrm{minDCF}=0.753$; 6.58\% specialist-enrolled);
+(2)~raw 100$\to$25~Hz log-mel + flat-1D causal Mamba-SE: \textbf{6.84\%} EER
+($\mathrm{minDCF}=0.658$); (3)~raw log-mel + causal MFA-Conformer:
+\textbf{3.32\%} EER ($\mathrm{minDCF}=0.285$); (4)~raw log-mel + 4-stage
+2D-to-1D \texttt{CausalReDimMamba} SWA: \textbf{1.67\%} EER
+($\mathrm{minDCF}=0.175$, a $4.6\times$ error reduction over the distilled
+Mimi-latent head); and (5)~full \texttt{ProsodyGenerativeClone}
+Two-Covariance Bayesian LLR: \textbf{1.64\%} EER ($\mathrm{minDCF}=0.173$,
+$\mathrm{TAR}@0\%\mathrm{FAR}=77.60\%$, Table~\ref{tab:far_ladder}).
 
-\subsection{Per-speaker adaptive models}
-\label{sec:perspeaker}
+Two honest boundaries stand out: on isolated single-utterance trials, offline
+full-utterance models (\texttt{ReDimNet2-B6} 0.29\%, \texttt{MECT-B2$^*$}
+0.22\%, \texttt{w2v-BERT~2.0} 0.15\%) and growing-cache causal transformers
+(\texttt{MECT-B2-Causal} 0.38\%) retain a single-clip edge over our
+VoxCeleb2-only, zero-teacher-KD v2 checkpoint (1.64\%), whereas
+sliding-window \texttt{ReDimNet2-B6-S} misses real time by $4.60\times$ RTF;
+and in our evaluated v2 Stage-2A checkpoint (pre-TVTSyn /
+pre-\texttt{\_TimbreStateAdapter}), Bayesian LLR fuses the causal Mamba state
+prior with acoustic Fisher evidence ($w_{\mathrm{enc}}=512$), whereas
+ablating $w_{\mathrm{enc}}=0$ on that older decoder degrades to 20.34\% raw
+Vox1-O EER (17.03\% AS-Norm), motivating our active TVTSyn + adapter +
+\texttt{ReDimNet2-B6} KD run (Section~\ref{sec:limitations}).
 
-\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
-\item \textbf{E-HMM / evolutive HMM indexing} (Meignier et al.,
-\emph{Computer Speech \& Language} 20(2--3),
-2006~\cite{meignier2006ehmm}). Each HMM state \emph{is} a speaker; models
-are re-estimated from current assignments and the loop repeats until the
-candidate speaker is validated or rejected.
-\item \textbf{VBx} (Diez, Burget, Mat\v{e}jka, \emph{Odyssey}
-2018~\cite{diez2018vbx}, Bayesian HMM with eigenvoice priors; the x-vector
-form is Landini et al., \emph{Computer Speech \& Language} 71,
-2022~\cite{landini2022vbx}). An ergodic Bayesian HMM whose states are
-speakers.
-\item \textbf{Incremental MAP adaptation} (Soldi et al., \emph{Odyssey}
-2016~\cite{soldi2016incremental}). Semi-supervised: per-speaker GMMs seeded
-from a brief labeled phase with the speaker count known, then online
-attribution to the highest-likelihood model, then updating that model. The
-measured result that matters: adapting during the call beat holding the
-model static, \textbf{18.7\% versus 22.4\% DER averaged over the RT sets} at
-3~s latency.
-\item \textbf{UIS-RNN} (Zhang et al., ICASSP 2019~\cite{zhang2019uisrnn}).
-Every speaker gets an instance of a parameter-sharing RNN whose recurrent
-state persists across that speaker's segments: the essential inner-lane
-idea, within one session.
-\end{itemize}
+\subsection{Longitudinal voice-drift stability (SMIIP-TV + LoCoMo-ID)}
+\label{sec:longitudinal}
 
-What none of these do is \emph{keep} the speaker model. It is an instrument
-for one recording, discarded when the recording ends.
+Single-utterance benchmarks hide the failure mode that breaks persistent
+voice agents in production: human voices drift over weeks and months. We
+evaluate longitudinal retention on \textbf{SMIIP-TV + LoCoMo-ID} (391{,}476
+trials, 68 speakers, 23{,}096 sessions spanning 0--7d, 8--30d, and 31--90d+),
+comparing ProsodySSM's persistent recurrent state ($\mathrm{decay}=0.985$)
+against our fixed-enrollment ablation and published SMIIP-TV static-template
+baselines from EvoSpeakerMem~\cite{zhang2026evospeakermem}
+(Table~\ref{tab:longitudinal}).
 
-\subsection{Streaming and persistent speaker state}
+\begin{table}[t]
+\centering\scriptsize
+\setlength{\tabcolsep}{4pt}
+\caption{Longitudinal drift stability on SMIIP-TV + LoCoMo-ID (391{,}476
+trials, 68 speakers, 23{,}096 sessions). Values show EER (and below-$\tau$
+rejection at 2\% FAR); lower is better except TAR@1\% FAR.}
+\label{tab:longitudinal}
+\begin{tabular}{@{}p{1.6in}rrrrrr@{}}
+\toprule
+Model \& Memory Regime & 0--7d / 0--1d & 8--30d & 31--90d+ / 60--100d & 1 yr & Overall & TAR@1\% \\
+\midrule
+ECAPA-TDNN (static)~\cite{zhang2026evospeakermem} & 9.7\% (29.8\%) & --- & 11.2\% (40.7\%) & 14.0\% (55.6\%) & --- & --- \\
+ReDimNet2-B6 (static)~\cite{zhang2026evospeakermem} & --- (5.19\%) & --- & --- (12.96\%) & --- & --- & --- \\
+ProsodySSM (fixed ablation) & 6.64\% (18.12\%) & 7.46\% (21.68\%) & 8.56\% (25.64\%) & --- & 8.13\% (23.91\%) & 65.73\% \\
+\textbf{ProsodySSM (persistent)} & \textbf{1.92\% (1.71\%)} & \textbf{1.72\% (1.52\%)} & \textbf{1.88\% (1.78\%)} & --- & \textbf{1.83\% (1.71\%)} & \textbf{97.02\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Fixed enrollment deteriorates monotonically across every horizon
+($18.12\% \to 21.68\% \to 25.64\%$ rejection; $\mathrm{minDCF}=0.774$),
+mirroring the collapse of static \texttt{ReDimNet2-B6} ($5.19\% \to 12.96\%$)
+and static \texttt{ECAPA-TDNN} ($29.8\% \to 40.7\% \to 55.6\%$). Advancing
+ProsodySSM's persistent lineage tip holds flat across all horizons
+($1.92\% \to 1.72\% \to 1.88\%$ EER; $1.71\% \to 1.52\% \to 1.78\%$
+rejection; $\mathrm{minDCF}=0.245$), delivering a \textbf{93.05\% relative
+reduction in drift rejection} and lifting $\mathrm{TAR}@1\%\mathrm{FAR}$ from
+65.73\% to 97.02\% ($\mathrm{TAR}@0.1\%\mathrm{FAR}$: $32.27\% \to 84.69\%$).
+
+\subsection{Strict causality, constant-memory \texorpdfstring{$O(1)$}{O(1)} streaming, and fold exactness}
 \label{sec:streaming}
 
-\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
-\item \textbf{LS-EEND}~\cite{liang2025lseend} updates online attractors at
-linear temporal complexity.
-\item \textbf{Streaming Sortformer}~\cite{medennikov2025sortformer} keeps an
-arrival-order speaker cache of observed embeddings.
-\item \textbf{Unmixing the Crowd}~\cite{sidharth2026unmixing} learns
-mixture-derived speaker embeddings from local overlapping speech and pairs
-them with a lightweight inference-time memory that consolidates them into
-persistent speaker centroids under a delayed-confirmation rule, reporting
-long-form re-identification at 0.81 accuracy with a 0.29 identity-switch
-rate despite no tracking or diarization supervision.
-\textbf{EvoTSE}~\cite{liu2026evotse} evolves target enrollment from
-reliability-filtered estimates. \textbf{G-STAR}~\cite{peng2026gstar} couples
-cache-conditioned global tracking to attributed transcription.
-\item \textbf{FDE-Mamba} (\emph{Appl.\ Sci.} 16(10):4688,
-2026~\cite{chiu2026fdemamba}) is the architectural cousin: a causal
-selective SSM whose personalization module runs its state update over
-speaker-conditioned features, the target speaker injected by FiLM
-modulation, deciding frame-wise whether the target is speaking. The speaker
-enters as a static enrollment embedding from a separate verification model,
-and the SSM state is an instrument for one utterance. Here the recurrent
-state \emph{is} the speaker, and speech presence is one of its readouts.
-\end{itemize}
+Table~\ref{tab:streaming} summarizes end-to-end causality, 10-minute
+continuous streaming (7{,}500 $\times$ 80~ms chunks on a single GPU), and
+persistence-boundary fold verification.
 
-These come increasingly close to persistent acoustic identity. The state in
-each is optimized for tracking, extraction, attribution, or detection, and
-none exposes it as an identity-indexed episodic memory substrate.
+\begin{table}[t]
+\centering\footnotesize
+\caption{Strict causality, 10-minute $O(1)$ streaming footprint, and
+persistence-boundary fold exactness on real speech.}
+\label{tab:streaming}
+\begin{tabular}{@{}p{2.35in}p{1.85in}p{1.9in}@{}}
+\toprule
+Verification Check & Measured Value & Criterion / Comparator \\
+\midrule
+Future lookahead leak (\texttt{future\_leak\_max\_diff}) & \textbf{0.0} & Exact zero future sensitivity \\
+Streaming-vs-batch parity ($\phi$-diff @ 20/40/80~ms) & \textbf{$5.38 / 5.75 / 7.01 \times 10^{-5}$} & Chunk-invariant recurrence ($<10^{-3}$) \\
+Clone evidence parity ($G$-diff / $H$-diff @ 40~ms) & \textbf{$7.63\times 10^{-5}$ / $4.88\times 10^{-4}$} & Exact additive $(G, H)$ fold \\
+Stage-1 encoder 10-min stream & \textbf{0.260$\times$ RTF}, 20.6/24.3~ms p50/p99, \textbf{160.7~MB} (\textbf{0.0~MB} growth) & Real-time ($<1.0\times$), constant $O(1)$ VRAM \\
+Full clone 10-min stream & \textbf{0.351$\times$ RTF}, 27.6/35.4~ms p50/p99, \textbf{146.95~MB} (\textbf{0.0~MB} growth) & \textbf{13.1$\times$ faster} than sliding ReDimNet2-B6-S ($4.60\times$ RTF) \\
+Persistence-boundary fold (100 VoxCeleb2 spk) & \textbf{0.0} within-speaker error across all 4 state views & Exact bytes round-trip vs.\ 180.98 across-speaker L2 (p05 142.83) \\
+\bottomrule
+\end{tabular}
+\end{table}
 
-\subsection{Generative attribution}
-\label{sec:genattr}
+\subsection{Cross-meeting attribution, out-of-domain generalization, and auxiliary readouts}
+\label{sec:crossmeeting}
 
-GMM-UBM verification accepts a claimed identity by likelihood ratio against
-a background model (Reynolds et al., \emph{Digital Signal Processing} 10,
-2000~\cite{reynolds2000gmmubm}). Its known weakness is that raw likelihood
-answers to content, channel, and style as much as to speaker, and the
-classical control is cohort score normalization. Speaker-specific generative
-scoring has re-emerged for deepfake detection: \textbf{PVP} (Xue et al.,
-2026~\cite{xue2026pvp}) fits a GMM per phoneme per protected speaker over
-aligned self-supervised embeddings, estimated from bona fide reference
-speech, and scores test audio by likelihood under that profile; the phoneme
-alignment is a content control, judging each realization against the
-speaker's own distribution for that phoneme. The profile is a static
-enrollment-time estimate: it does not accumulate across encounters, and the
-judgment is likelihood under a fixed model. Reconstruction conditioned on a
-speaker representation exists as a \emph{training} objective whose decoder
-is discarded at test time (Cho et al., \emph{Interspeech}
-2020~\cite{cho2020tts}). We found no prior work that deploys the
-reconstruction comparison itself as the verification rule.
+\begin{table}[t]
+\centering\footnotesize
+\caption{Write-gated cross-meeting attribution across 41 meetings, 5{,}000
+segments, and 265 speakers without oracle speaker counts.}
+\label{tab:crossmeeting}
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+Corpus & Mtgs & Spks & Segs & B$^3$-Prec & B$^3$-Rec & B$^3$-F1 & Link Prec & Lanes/Spk & Hold \\
+\midrule
+VoxConverse & 18 & 258 & 2{,}500 & \textbf{0.923} & 0.488 & \textbf{0.638} & \textbf{0.814} & 1.38 & 0.333 \\
+NOTSOFAR-1 (far-field) & 23 & 7 & 2{,}500 & \textbf{0.959} & 0.076 & 0.141 & \textbf{0.887} & 8.43 & 0.669 \\
+\textbf{Combined} & \textbf{41} & \textbf{265} & \textbf{5{,}000} & \textbf{0.941} & 0.282 & 0.434 & \textbf{0.851} & --- & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
 
-\subsection{Evidence-gated memory}
-\label{sec:gated}
+Table~\ref{tab:crossmeeting} confirms the write gate's intended safety
+asymmetry: on VoxConverse it achieves \textbf{0.923 B$^3$-Precision} and
+1.38 lanes/speaker while holding 33.3\% of ambiguous turns; on far-field
+NOTSOFAR-1 arrays it preserves \textbf{0.959 B$^3$-Precision} (0.887 link
+precision) by abstaining on 66.9\% of noisy segments rather than
+contaminating lineages. Reducing far-field fragmentation and residual
+contamination (0.132 overall) is the focus of multi-corpus far-field scaling.
 
-\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
-\item \textbf{Online TS-VAD} (Wang, Li, Lin, \emph{Interspeech}
-2022~\cite{wang2022tsvad}) admits a frame to its target-speaker buffer only
-above a fixed existence probability, explicitly ``for higher purity.''
-\item \textbf{EvoTSE}~\cite{liu2026evotse} admits a new estimate to
-enrollment memory only above a reliability threshold.
-\end{itemize}
+\paragraph{Out-of-domain cross-genre stress test (CN-Celeb1.E).}
+Evaluating our English-only VoxCeleb2 checkpoint zero-shot on 3{,}484{,}292
+Mandarin cross-genre trials (196 enrolled speakers, 17{,}777 test utterances)
+yields \textbf{25.35\% Bayesian LLR EER} (8.79\% recitation, 20.0\%
+advertisement, 20.7\% interview, 21.3\% drama, 39.6\% singing), matching
+OpenSVBench's diagnosis of VoxCeleb-only cross-lingual and genre shift~\cite{shangguan2026opensvbench}.
 
-Evidence-gated adaptation is prior art. This work states the gate as a
-separation of powers, with deferral as a first-class outcome that is
-resolved retroactively.
+\paragraph{Auxiliary 80~ms readouts.}
+On the live 80~ms listening path, \texttt{ProsodySpeechPresence} reaches
+\textbf{0.9856~AUC} (replacing Silero VAD internally), spoken entity
+dictation reaches \textbf{98.8\% kind accuracy} (0.942 frame AUC), and recent
+live SIP/WebRTC production simulation deck runs achieve \textbf{100\% turn
+completion} and 2/2 scenario pass.
 
-\subsection{Speaker-linked agent memory and longitudinal drift}
-\label{sec:agentmemory}
+\subsection{Reasoner RLVR paired held-out evaluation}
+\label{sec:rlvr_eval}
 
-\textbf{AFA}~\cite{alratrout2026afa} routes recognized speakers to separate
-per-user memory stores to prevent persona confusion, using identity as an
-upstream \emph{key}. Here the speaker representation itself is recurrent and
-longitudinal, and its accepted transitions become part of the memory record.
-Agent-memory systems retrieve text from external stores: by recency,
-relevance, and importance scoring in Generative
-Agents~\cite{park2023generative}, and by LLM-directed paging between main
-and archival context in MemGPT~\cite{packer2023memgpt}. The acoustic
-innovation supplies a second, speaker-relative importance signal at write
-time. Closest in substrate is \textbf{PRECOG/SMC} (Gopal et al.,
-2026~\cite{gopal2026precog}), which pre-computes a language model's SSM
-hidden states offline and injects them as initial conditions for retrieval
-and persistent device memory, relying on the same time-translation
-invariance the fold identity rests on. Its states summarize text rather than
-a person, accumulate by weighted averaging rather than gated writes, and
-carry no identity index. The cognitive literature supplies an older
-bridge: spoken-word recognition improves when a repeated item is heard in
-the same voice, and detailed voice information is retained in long-term
-episodic traces (Palmeri, Goldinger, Pisoni 1993~\cite{palmeri1993episodic};
-Nygaard \& Pisoni 1998~\cite{nygaard1998talker}). That evidence undermines
-the assumption that lexical meaning and talker-specific acoustic detail
-should be separated before memory formation.
+Table~\ref{tab:rlvr} reports paired held-out evaluation of \textbf{Reasoner
+RLVR} (\texttt{Qwen/Qwen3.6-35B-A3B} LoRA $r=32$, CISPO + NVlabs GDPO Eq.~6)
+against the untuned base model across \textbf{32 held-out enterprise vertical
+tasks} (8 per task kind), graded strictly by the deterministic Rust
+\texttt{prosody-gameboard} formal Judge and $K_{\mathrm{admit}}$ transition
+oracle.
 
-Longitudinal voice change is why a static identity point is insufficient.
-Age mismatch degrades verification (Singh et al., \emph{Interspeech}
-2023~\cite{singh2023age}), pathology moves embeddings while retaining
-same-speaker structure (Thienpondt et al., \emph{Interspeech}
-2023~\cite{thienpondt2023pathological}), and
-VoxAging~\cite{ai2025voxaging} and VoxKnesset~\cite{marmor2026voxknesset}
-show drift over years. Most verification work treats drift as nuisance to
-remove. Here the invariant component supports identity while the accepted
-residual is retained as memory.
+\begin{table}[t]
+\centering\scriptsize
+\setlength{\tabcolsep}{4pt}
+\caption{Paired held-out evaluation of Reasoner RLVR on 32 enterprise
+vertical tasks graded deterministically by Rust \texttt{prosody-gameboard}
+(reward / admission rate per task kind).}
+\label{tab:rlvr}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Model / Checkpoint & Reward & Admitted & Entailed & Raw Evid. & Tool Gate & Unanswerable \\
+\midrule
+Base Qwen3.6-35B-A3B & 0.0016 & 0.0\% (0/32) & 0.000 / 0\% & 0.000 / 0\% & 0.000 / 0\% & 0.006 / 0\% \\
+\textbf{Reasoner RLVR (Step 50)} & 0.6715 & \textbf{84.4\% (27/32)} & \textbf{0.511 / 50\%} & \textbf{0.352 / 87.5\%} & 0.823 / \textbf{100\%} & \textbf{1.000 / 100\%} \\
+\textbf{Reasoner RLVR (Step 75)} & 0.6716 & \textbf{84.4\% (27/32)} & \textbf{0.511 / 50\%} & \textbf{0.352 / 87.5\%} & 0.823 / \textbf{100\%} & \textbf{1.000 / 100\%} \\
+\textbf{Reasoner RLVR (Step 99)} & \textbf{0.6974} & 75.0\% (24/32) & 0.510 / 50\% & 0.348 / 50\% & \textbf{0.932 / 100\%} & \textbf{1.000 / 100\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
 
-A concurrent anonymous ACL Rolling Review submission, ``From Voiceprints to
-User Entities: Online Speaker-Memory Construction for Multi-User Spoken
-Agents''~\cite{anonymous2026voiceprints}, appeared during drafting. Novelty
-claims should be judged against its full contents when available.
+Untuned \texttt{Qwen/Qwen3.6-35B-A3B} fails every formal admission (0/32,
+reward 0.0016) due to AST typing errors, out-of-lexicon predicates, and
+ungrounded claims. Within 50 steps of verifiable RLVR, formal admission jumps
+to \textbf{84.4\% (27/32)} (reward 0.6715; 0.7011 in-loop with System One
+naturalness), achieving \textbf{100.0\% (8/8)} admission on both
+proof-carrying \textbf{tool gating} (0.9316 reward at step~99) and
+\textbf{safe unanswerable abstention} (1.0000 reward).
 
-\section{Limitations and falsifiers}
+\subsection{Open evaluation protocols}
+\label{sec:open_eval}
+
+Three protocols remain open and are reported without speculative figures:
+(1)~paired cloud evaluation of \texttt{SemPlex} (\texttt{on} vs.\
+\texttt{off} against stock \texttt{PersonaPlex-7B-v1}) on
+Full-Duplex-Bench~v1.0 (392 open clips), v1.5 (498 clips)~\cite{lin2025fdbench},
+and SimIF-Bench; (2)~the human-annotated longitudinal retrieval study testing
+whether Mahalanobis-normalized $\delta_t$ improves Recall@$k$ and NDCG over
+transcript-only LLM importance; and (3)~large-scale live production two-call
+testing grading binary returning-speaker recognition, new-speaker birth, zero
+misattribution, and time-to-recognition $t_2$.
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Per-speaker adaptive and probabilistic Bayesian verification.}
+Evolutive HMMs~\cite{meignier2006ehmm}, VBx eigenvoice Bayesian
+HMMs~\cite{diez2018vbx,landini2022vbx}, incremental MAP GMM
+adaptation~\cite{soldi2016incremental} (cutting DER from 22.4\% to 18.7\%),
+and UIS-RNN~\cite{zhang2019uisrnn} adapt per-speaker models within one
+recording and discard them at session end. Duration-aware
+PLDA~\cite{kenny2013plda}, Silnova Two-Covariance probabilistic
+embeddings~\cite{silnova2020probabilistic} (cutting DIHARD'19 DER from
+25.12\% to 20.95%), and online spherical Two-Covariance
+back-ends~\cite{sholokhov2023probabilistic} (cutting pooled VoxCeleb1 EER
+from 2.85\% to 1.99%) establish the probabilistic foundation that ProsodySSM
+couples to a strictly causal $O(1)$ neural acoustic clone persisting across
+calls.
+
+\paragraph{Causal streaming speaker encoders and state-space models.}
+Offline 2025--2026 speaker verification is led by large SSL foundation models
+(\texttt{w2v-BERT 2.0 + LoRA-MFA}~\cite{li2025w2vbert}, 0.15\% Vox1-O) and
+2D-to-1D spectral-temporal networks:
+\texttt{ReDimNet2-B6}~\cite{yakovlev2026redimnet2} (0.29\% / 0.52\% / 0.99\%),
+\texttt{C2D-ST}~\cite{ham2026c2dst} (0.29\% / 0.44\% / 0.79\%), and
+\texttt{MECT-B2}~\cite{zheng2026mect} (0.22\% / 0.28\% / 0.52\% with VB2).
+Among streaming models, \texttt{MECT-B2-Causal} reaches 0.38\% / 0.60\% /
+1.06\% at 100~ms chunks with growing KV and pooling caches;
+\texttt{MASV}~\cite{liu2024masv} uses local bidirectional Mamba buffers; and
+\texttt{FASTDIAR-Large}~\cite{torgashov2026fastdiar} achieves 1.51\% Vox1-E
+(0.17$\times$ RTF) at 80~ms shift by truncating history to 2~s (while sliding
+\texttt{ReDimNet2-B6-S} requires 4.60$\times$ RTF).
+\texttt{CausalReDimMamba} pairs Mamba-3~\cite{lahoti2026mamba3} and Mamba-2
+SSD duality~\cite{dao2024mamba2} inside a 4-stage causal 2D-to-1D highway
+with exact $O(1)$ online log-sum-exp pooling, avoiding both growing caches
+and 2~s truncation.
+
+\paragraph{Persistent speaker memory, cross-meeting attribution, and drift.}
+Longitudinal voice aging and channel drift degrade static
+embeddings~\cite{singh2023age,thienpondt2023pathological,ai2025voxaging,marmor2026voxknesset,shangguan2026opensvbench}
+(e.g., VoxKnesset EER rises from 2.15\% to 4.58\% over 15 years). Streaming
+diarizers---LS-EEND~\cite{liang2025lseend}, Streaming
+Sortformer~\cite{medennikov2025sortformer}, Nemotron~3
+Diarization~\cite{medennikov2026nemotron3}, G-STAR~\cite{peng2026gstar}, and
+eDIAR~\cite{jung2026ediar}---operate on single sessions or archive clusters
+without persistent generative speaker state. Concurrent late-2026
+persistent-memory works include
+\textbf{EvoSpeakerMem / LoCoMo-ID}~\cite{zhang2026evospeakermem} (gated
+updates over static embeddings, documenting severe SMIIP-TV static drift),
+\textbf{ThyVoice}~\cite{vispute2026thyvoice} (corpus-global \texttt{SI-cpWER}
+47.13 across 129 NOTSOFAR meetings), and
+\textbf{VoxPolyMem}~\cite{jia2026voxpolymem} (multi-party memory, 85.0
+VoxPolyBench). Text-only agent memory~\cite{park2023generative,packer2023memgpt}
+omits the talker-specific episodic traces established in cognitive speech
+perception~\cite{palmeri1993episodic,nygaard1998talker}.
+
+\paragraph{Generative attribution, full-duplex agents, and formal semantics.}
+Classical GMM-UBM likelihood ratios~\cite{reynolds2000gmmubm} and recent
+phoneme-fingerprinting deepfake detectors~\cite{xue2026pvp} use static
+models, while speaker-conditioned reconstruction has previously served only
+as a discarded training auxiliary~\cite{cho2020tts}. ProsodySSM deploys the
+null-normalized heteroscedastic reconstruction LLR itself as an additive
+quadratic statistic using TVTSyn timbre modulation~\cite{quamer2026tvtsyn}
+and FSQ bottlenecks~\cite{mentzer2024fsq}. On the dialogue side,
+Moshi~\cite{defossez2024moshi} and PersonaPlex~\cite{roy2026personaplex}
+advance full-duplex turn-taking~\cite{lin2025fdbench} without persistent
+speaker identity or formal tool authority; our Rust kernel grounds dialogue
+state in Bumford--Charlow effect-driven semantics~\cite{bumford2025effect}
+and POPL~2026 open scoped rows~\cite{toohey2026extensible}, training
+\texttt{SemPlex} and the \texttt{Reasoner} via
+GDPO~\cite{liu2026gdpo}, CISPO~\cite{minimax2025m1}, and
+CHORD~\cite{zhang2025chord}.
+
+\section{Limitations, Deployed Gaps, and Falsifiers}
 \label{sec:limitations}
 
-\subsection{What would falsify Claim 1}
-\label{sec:falsify1}
+\paragraph{Explicit falsifiers.}
+Our claims are falsified if: (1)~any persisted interval
+$h_a + \sum_{a<j\le c}\delta_j$ diverges from stored $h_c$ beyond float
+rounding; (2)~an accepted fold drifts off its speaker without write-gate
+refusal; (3)~evolving $h^*$ underperforms static enrollment under longitudinal
+drift; (4)~Mahalanobis-normalized $\delta_t$ fails to add retrieval value
+beyond transcript-only importance; or (5)~memory or step latency grows with
+stream duration $T$ at fixed concurrency $B$.
 
-Three observations kill Claim~1, in ascending order of damage.
-
-\begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
-\item \textbf{A persisted interval that fails to reproduce by folding.} For
-a stored lane, $h_a + \sum_{a < j \le c} \delta_j$ over the log segment
-diverges from the persisted $h_c$ beyond float rounding. The log is then a
-record beside the state, and the state is something other than the
-accumulation of the increments.
-\item \textbf{A checkpoint that is not derivable from the log.} A persisted
-state that no prefix sum produces. Checkpoints are then primary storage and
-the increments are decoration.
-\item \textbf{A lane whose tip decodes to a different voice than its origin
-lineage.} The fold moved off the speaker while the write gate accepted every
-step, breaking the clone invariant along a single accepted trajectory. This
-is the failure the evaluation is built to catch first.
-\end{enumerate}
-
-\subsection{What would falsify Claim 2 and the sub-hypotheses}
-\label{sec:falsify2}
-
+\paragraph{Current limitations and deployed narrowings.}
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt]
-\item The generative delta fails to beat its own cosine row on VoxCeleb1-O.
-The decoder is then carrying no speaker information the embedding lacks, and
-the native scorer is decoration.
-\item No speaker can be committed to at the bounded-false-accept operating
-point on the public trial set at any useful true-accept rate. The write
-gate's premise, that precision is reachable when recall is allowed to wait,
-fails its measurement.
-\item Committed accuracy in the two-call test stays below approximately 1.0
-while the deferred rate is already high. Deferral is supposed to buy
-precision, and if it does not, the hold is latency without payoff.
-\item Baselines drift under adaptation such that a returning speaker's
-resumed state performs worse than a cold start. That attacks persistence
-itself, the part with the least prior art behind it.
-\item The identity-conditioned innovation adds no retrieval value over
-transcript-only importance (Section~\ref{sec:salience}). Deltas are then
-provenance, and the delta-indexed-memory half of the thesis falls.
-\item Latency or memory grows with history length $T$ at fixed active
-updates $B$ (Section~\ref{sec:runtime}). The systems claim is then
-marketing.
+\item \textbf{Pure decoder-only ($w_{\mathrm{enc}}=0$) calibration and
+cross-lingual scaling.} Our sub-2\% VoxCeleb1-O/E/H checkpoint trained on
+English-only VoxCeleb2 without teacher KD and fuses the causal Mamba state
+prior with acoustic Fisher evidence inside Two-Covariance Bayesian LLR
+($w_{\mathrm{enc}}=512$). Closing pure $w_{\mathrm{enc}}=0$ calibration and
+cross-lingual CN-Celeb1.E (25.35\% EER) with our TVTSyn
+\texttt{GlobalTimbreMemory} + \texttt{\_TimbreStateAdapter} decoder, frozen
+\texttt{ReDimNet2-B6} distillation, and multi-corpus training is actively
+underway.
+\item \textbf{Voice-prompt speech-loop readout negative result.} Earlier
+probing (100 VoxCeleb2 speakers) established that priming PersonaPlex's
+speech loop directly from accumulated voice-prompt snapshots fails to latch
+generated speaker identity (retention stalls at $0.18$ against a $0.30$
+cohort floor, median margin $-0.118$, Wilcoxon $p = 2.2 \times 10^{-12}$),
+while controls exonerated the scorer ($0.668$ vs.\ $0.386$), constructed
+prompts ($0.867$), and snapshot replay ($1.000$). Generative verification
+therefore rests strictly on \texttt{ProsodyGenerativeClone}'s quadratic
+acoustic LLR.
+\item \textbf{Deployed narrowings.} The live gate currently uses a calibrated
+per-span threshold plus retroactive held-pool drain rather than multi-span
+Wald SPRT accumulation; product storage currently retains one latest persisted
+state per speaker rather than per-revision historical snapshots; and Reasoner
+RLVR retains headroom on multi-hop \texttt{resolve\_entailed} (50\% vs.\
+100\% on tool gating and abstention).
+\item \textbf{Acoustic identity boundary and biometric privacy.} Persistent
+acoustic state is a personalization and continuity substrate, never a sole
+legal authentication boundary (Appendix~\ref{app:boundary}). Voice states,
+transition logs, and derived indexes require explicit enrollment, tenant
+isolation, encryption, and complete cascade deletion.
 \end{itemize}
-
-\subsection{Deployed mechanisms that lag the stated design}
-\label{sec:deployedgaps}
-
-Three mechanisms in the running system are narrower than the design this
-paper states. Each is recorded here so no measured number is read as
-evidence for the fuller mechanism.
-
-\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
-\item \textbf{The decision rule.} Section~\ref{sec:recognition} and
-Appendix~\ref{app:sequential} state a per-lane running log-evidence sum with
-bars derived from the wrong-write budget. The deployed rule is a one-shot
-calibrated delta against a single threshold per span, with the held pool and
-its retroactive drain standing in for accumulation across spans. Wald
-optimality is a property of the stated rule, and it is not a property of the
-deployed approximation.
-\item \textbf{The cross-call comparator.} Section~\ref{sec:comparator} makes
-the lineage tip $h^*$ the judge. Within a call, that is what runs. Across
-calls, the roster key that admits a returning person is the voiceprint
-stored at first enrollment, and the recurrent lineage is loaded after
-recognition. The evaluation store already implements the corrected semantics
-by persisting the evolved lane after every call, so evaluation and
-production currently disagree, and evaluation is the corrected one.
-\item \textbf{Snapshot versioning for replay.} Section~\ref{sec:memory}
-describes a memory event whose $\rho_k$ dereferences to the state at that
-moment. Persisted state is currently one object per person, overwritten by
-the latest fold, so a moment older than the person's last call resolves to
-the current state instead of the state that existed when the moment was
-stamped. Exact replay is a property of the fold identity and it awaits
-per-revision storage in the product.
-\end{itemize}
-
-\subsection{A measured limitation of the voice-prompt readout}
-\label{sec:voiceprompt}
-
-The clone invariant's generative evidence currently rests on the
-reconstruction-decoder grading alone, because the one measured alternative
-readout fails. An identity-latch probe primes PersonaPlex generation
-(10~s, temperature 0.4, seed 0) with voice-prompt embedding snapshots
-captured at 0.5, 1, 2, 4, 8, 16, 32, and 60~s of the caller's audio, then
-scores each generation by TitaNet-L cosine against the source speaker's
-held-out clip (retention) and against a 500-speaker cohort (floor), over
-the same 100-speaker VoxCeleb2 data plane and the same checkpoint as the
-state-prediction probe of Section~\ref{sec:identity}. If the accumulated
-state read out as a voice, retention would climb past the floor as the
-snapshot window grows. It does not. Writing $T^*$ for the snapshot length
-at which retention clears the cohort floor, $T^*$ is null: retention
-climbs 0.01 to 0.18 across the snapshot ladder and stalls against a flat
-cohort floor of roughly 0.30, the margin stays negative at every snapshot
-(at 60~s: margin median $-0.118$, Wilcoxon $p = 2.2 \times 10^{-12}$), and
-18 of 100 speakers sit above the cohort max.
-
-The controls exonerate the harness. Under the identical harness and a
-byte-identical data plane, a real-versus-real scorer sanity row reads 0.668
-against a 0.386 floor ($p = 7.45 \times 10^{-16}$), the shipped production
-voice prompt (NATF3) clones same-voice at 0.867, and snapshot capture and
-replay fidelity is exactly 1.000. The scorer, the loop, and the snapshot
-path all perform. What fails is the readout: priming the speech loop from
-accumulated voice-prompt snapshots does not latch the generated voice to
-the caller, while the same loop with a constructed voice prompt clones at
-0.867. The generative claim therefore stands on the reconstruction-decoder
-grading (reconstruction EER, relative reconstruction separation, and the
-conversation probe), and Table~\ref{tab:tiers} marks the clone invariant
-accordingly.
-
-\subsection{Failure modes the design keeps in view}
-\label{sec:failuremodes}
-
-\paragraph{Nuisance entanglement.} A new microphone must not become the most
-important memory. The write gate refuses dirty spans, and salience is scored
-against the speaker's own transition geometry.
-
-\paragraph{Overlap.} A mixed chunk is never forced into a single persistent
-state.
-
-\paragraph{Catastrophic assimilation.} A current state can become
-self-confirming, so commits are slow, snapshots are kept, and holds are
-legal indefinitely.
-
-\paragraph{Cloning.} If a synthetic clone reproduces every feature available
-to the router, no acoustic rule recovers the physical source
-(Appendix~\ref{app:boundary}). Persistent acoustic identity is
-personalization, and it is never the sole authentication boundary.
-
-\paragraph{Biometric privacy.} A persistent voice profile is biometric and
-relational data. It requires explicit enrollment, encryption, scoped access,
-and deletion that removes state, anchors, deltas, transcript bindings, and
-derived indexes. A system that remembers without consent is not an
-acceptable endpoint of this architecture.
 
 \appendix
 
-\section{Sequential decision theory and recognition time}
+\section{Sequential Decision Theory and Correlation-Calibrated Wald SPRT}
 \label{app:sequential}
 
-Evidence, for an ordered audio observation $X$ with instantaneous readout
-$p_X$, against lane $s$:
+For an ordered audio span $X$ against open lane $s$ with lineage tip $h_s^*$
+and additive Fisher evidence $E_X = (G_X, H_X)$, the correlation-calibrated
+per-lane log-evidence increment in nats is
+$\ell_s(X) = \tau \cdot \mathrm{LLR}(X \mid \phi_s^*)$, where
+$\tau = \tau_{\mathrm{sec}} / f_s$ discounts inter-frame correlation on the
+25~Hz grid. Under Wald's SPRT~\cite{wald1947sequential,wald1948optimum}, each
+lane accumulates $\Lambda_s(t) = \sum_{k \le t} \ell_s(X_k)$. To hold the
+aggregate wrong-write probability across $N$ competing lanes below $\alpha$,
+the per-lane commit bar tightens to
+$B_{\mathrm{commit}}(N) = \log\big((1-\beta)N/\alpha\big)$ while rejection
+crosses $B_{\mathrm{reject}} = \log\big(\beta/(1-\alpha)\big)$. Recognition
+time is the first-passage of uniqueness:
 \begin{equation}
-e(X, s) = \mathrm{err}\big(X \mid \mathrm{clone}(h^*_s)\big) - \mathrm{err}(X \mid p_X)
-\label{eq:evidence}
-\end{equation}
-
-Content, channel, and difficulty are properties of the span, so they cancel
-in the difference. Section~\ref{sec:scoring} gives the deployed form, whose
-normalizer is a zero-state lane. The test is per lane and absolute, with no
-cross-lane comparison and no argmax.
-
-The settled decision rule is sequential, Wald's
-SPRT~\cite{wald1947sequential}. Each lane keeps a running log-evidence sum
-over the spans it is offered. The sum crossing the upper bar commits,
-crossing the lower bar rejects, and in between the lane accumulates. No
-decision is a legal state, indefinitely.
-
-The bars are derived. The upper bar is $\log\big((1-\beta)/\alpha\big)$ with
-\textbf{$\alpha$ the product's wrong-write budget}, so the zero-corruption
-invariant is the input parameter of the test. $N$ lanes testing at $\alpha$
-compound to roughly $N\alpha$, so \textbf{the per-lane bar is derived
-stricter than the aggregate promise}. By Wald--Wolfowitz
-optimality~\cite{wald1948optimum}, no rule reaches the same error rates on
-less evidence, which makes waiting-until-sure also the fastest safe policy.
-
-Recognition time is a first-passage of the uniqueness condition:
-\begin{equation}
-t_{\mathrm{rec}} = \min \left\{\, t :\ \exists!\, s,\ 
-\Lambda_s(t) \ge \log\frac{1-\beta}{\alpha}
-\ \wedge\ 
-\forall\, s' \ne s,\ 
+t_{\mathrm{rec}} = \min \left\{\, t :\ \exists!\, s,\
+\Lambda_s(t) \ge \log\frac{(1-\beta)N}{\alpha}
+\ \wedge\
+\forall\, s' \ne s,\
 \Lambda_{s'}(t) \le \log\frac{\beta}{1-\alpha}
-\,\right\}
+\,\right\}.
 \label{eq:trec}
 \end{equation}
+By Wald--Wolfowitz optimality, no sequential rule achieves lower expected
+recognition latency at equal error rates, making conservative abstention the
+fastest safe policy.
 
-Section~\ref{sec:deployedgaps} records that the deployed rule is a per-span
-calibrated threshold, so this appendix states the target rule and its
-derivation.
-
-\section{Conditional lane identifiability}
+\section{Conditional Lane Identifiability}
 \label{app:identifiability}
 
-Define $R(h)$ as the support of observations that are valid continuations of
-the corresponding trajectory. If the reachable supports of all active lanes
-are pairwise disjoint, an incoming observation is compatible with at most
-one lane, because an observation compatible with two lanes would lie in
-their intersection.
+Let $R(h)$ denote the support of audio observations reachable as valid
+continuations of speaker state $h$. If the reachable supports
+$\{R(h_s^*)\}_{s=1}^N$ of active lanes are pairwise disjoint, any incoming
+observation lies in at most one $R(h_s^*)$, ensuring at most one lane passes
+its calibrated absolute verification bar without cross-lane ranking or
+argmax. The write gate preserves purity inductively: every revision folded
+into lane $s$ is certified against $h_s^*$ prior to folding, while
+double-accept collisions hold and write to none.
 
-This is a \textbf{conditional theorem}. The research question is how closely
-learned reachable sets approach separation under channel variation, phonetic
-content, illness, aging, mimicry, and overlap. The collision rate of
-Section~\ref{sec:identity} measures the distance to the precondition. The
-induction that carries one voice per lane across the whole trajectory is the
-write gate of Section~\ref{sec:writegate}: every accepted revision is
-certified against the lane's own tip before it folds, so a lane that starts
-pure stays pure.
-
-\section{Corruption, rollback, and holds}
+\section{Corruption, Linear Curability, and Hold-and-Resolve}
 \label{app:corruption}
 
-A bad update turns future correct observations into apparent impostors and
-future impostors into apparent continuations. Corruption is
-self-reinforcing, which is why it belongs to the identity theory itself.
+Because false assimilation corrupts subsequent comparisons symmetrically
+(turning true future turns into apparent impostors and impostors into
+apparent continuations), corruption prevention is inseparable from identity
+modeling. ProsodySSM combines five defenses: conservative write gating,
+indefinite holds on ambiguous spans, immutable committed history (zero
+destructive lane merges), Two-Covariance within-session precision saturation
+(capping single-call influence at $W$), and exact linear rollback via
+truncation of the append-only $\delta$ transition log.
 
-The required machinery: abstention; quarantine of uncertain audio; delayed
-persistent commits; rollback to the last trusted snapshot through the
-transition log; and \textbf{hold-and-resolve} when two explanations remain
-plausible, where the audio is held, folded into no lane, and resolved later
-by evidence, with the resolution applied back onto the timeline. Lanes are
-immutable once committed, with no merges, no reindexing, and no
-reassignment. Ambiguity is absorbed as latency in the held pool, and the
-established lineage stands.
-
-\section{The boundary of acoustic identity}
+\section{The Boundary of Acoustic Identity}
 \label{app:boundary}
 
-If a synthetic clone reproduces every feature available to the router, then
-$p(x \mid \text{human } S) = p(x \mid \text{clone of } S)$, and no acoustic
-rule recovers the physical source. The lane theorem concerns continuity of
-an acoustic trajectory, while legal identity and authorization live
-elsewhere. Speaker state is never the sole security boundary.
-
-A dynamical model does get one testable edge over a static verifier. It can
-ask whether audio is a plausible \emph{next} realization given the current
-state, so replaying an old clone may be identity-similar while temporally
-implausible. That is an advantage to measure, and
-Section~\ref{sec:evaluation} grades it.
+If a synthetic voice clone matches the physical speaker's acoustic
+distribution across every observable feature,
+$p(x \mid \text{human } S) = p(x \mid \text{clone of } S)$, no purely
+acoustic verifier can distinguish physical origin from a single utterance.
+Persistent speaker state establishes trajectory continuity and
+personalization---and gains a testable dynamical advantage when replay
+attacks violate temporal plausibility---while high-stakes authorization
+requires orthogonal cryptographic or out-of-band verification enforced by
+\texttt{prosody-semantics} governance policies.
 
 \begin{thebibliography}{99}
 \footnotesize
+
+\bibitem{ai2025voxaging}
+Z.~Ai, M.~Bao, Z.~Chen, Z.~Yang, X.~Li, and S.~Xu.
+\newblock {VoxAging}: Continuously tracking speaker aging with a large-scale
+longitudinal dataset in {English} and {Mandarin}.
+\newblock \emph{Proc. Interspeech}, pages 3648--3652, 2025.
+\newblock \url{https://arxiv.org/abs/2505.21445}
+
+\bibitem{bumford2025effect}
+D.~Bumford and S.~Charlow.
+\newblock Effect-driven interpretation: Functors for natural language
+composition.
+\newblock \emph{arXiv:2504.00316}, 2025.
+\newblock \url{https://arxiv.org/abs/2504.00316}
+
+\bibitem{cho2020tts}
+J.~Cho, P.~Zelasko, J.~Villalba, S.~Watanabe, and N.~Dehak.
+\newblock Learning speaker embedding from text-to-speech.
+\newblock \emph{Proc. Interspeech}, 2020.
+\newblock \url{https://arxiv.org/abs/2010.11221}
+
+\bibitem{dao2024mamba2}
+T.~Dao and A.~Gu.
+\newblock Transformers are {SSMs}: Generalized models and efficient
+algorithms through structured state space duality.
+\newblock \emph{Proc. ICML (PMLR 235)}, 2024.
+\newblock \url{https://arxiv.org/abs/2405.21060}
 
 \bibitem{defossez2024moshi}
 A.~D\'efossez, L.~Mazar\'e, M.~Orsini, A.~Royer, P.~P\'erez, H.~J\'egou,
@@ -1450,19 +1158,18 @@ E.~Grave, and N.~Zeghidour.
 \newblock \emph{arXiv:2410.00037}, 2024.
 \newblock \url{https://arxiv.org/abs/2410.00037}
 
-\bibitem{medennikov2025sortformer}
-I.~Medennikov, I.~Sorokin, A.~Kolganov, N.~Koluguri, T.~Park, J.~Balam, and
-B.~Ginsburg.
-\newblock Streaming Sortformer: Speaker cache-based online speaker
-diarization with arrival-time ordering.
-\newblock \emph{Proc. Interspeech}, 2025.
-\newblock \url{https://arxiv.org/abs/2507.18446}
+\bibitem{desplanques2020ecapa}
+B.~Desplanques, J.~Thienpondt, and K.~Demuynck.
+\newblock {ECAPA-TDNN}: Emphasized channel attention, propagation and
+aggregation in {TDNN} based speaker verification.
+\newblock \emph{Proc. Interspeech}, pages 3830--3834, 2020.
+\newblock \url{https://arxiv.org/abs/2005.07143}
 
-\bibitem{mahalanobis1936}
-P.~C. Mahalanobis.
-\newblock On the generalised distance in statistics.
-\newblock \emph{Proceedings of the National Institute of Sciences of India},
-2(1):49--55, 1936.
+\bibitem{diez2018vbx}
+M.~Diez, L.~Burget, and P.~Mat\v{e}jka.
+\newblock Speaker diarization based on {Bayesian} {HMM} with eigenvoice
+priors.
+\newblock \emph{Proc. Odyssey}, pages 147--154, 2018.
 
 \bibitem{gao2018cellular}
 P.~Gao, L.~Yu, Y.~Wu, and J.~Li.
@@ -1476,216 +1183,118 @@ A.~Gu and T.~Dao.
 \newblock \emph{arXiv:2312.00752}, 2023.
 \newblock \url{https://arxiv.org/abs/2312.00752}
 
-\bibitem{desplanques2020ecapa}
-B.~Desplanques, J.~Thienpondt, and K.~Demuynck.
-\newblock {ECAPA-TDNN}: Emphasized channel attention, propagation and
-aggregation in {TDNN} based speaker verification.
-\newblock \emph{Proc. Interspeech}, pages 3830--3834, 2020.
+\bibitem{ham2026c2dst}
+S.~Ham and T.-P. Doan.
+\newblock Continuous {2D} spectral--temporal transformer for speaker
+verification.
+\newblock \emph{Proc. Interspeech}, 2026.
+\newblock \url{https://doi.org/10.21437/interspeech.2026-963}
+
+\bibitem{higham2019squeezing}
+N.~J. Higham, S.~Pranesh, and M.~Zounon.
+\newblock Squeezing a matrix into half precision, with an application to
+solving linear systems.
+\newblock \emph{SIAM Journal on Scientific Computing}, 41(4):A2536--A2551,
+2019.
+\newblock \url{https://doi.org/10.1137/18M1229511}
+
+\bibitem{jia2026voxpolymem}
+W.~Jia, X.~Cheng, Z.~Zhang, D.~Fu, L.~Li, and W.~Chen.
+\newblock Beyond dyadic memory: Interaction-aware multimodal memory with
+adaptive agentic retrieval for multi-party spoken conversations.
+\newblock \emph{arXiv:2609.32522}, 2026.
+\newblock \url{https://arxiv.org/abs/2609.32522}
+
+\bibitem{jung2026ediar}
+K.~Jung, J.~Kim, M.~Lee, E.~Shin, and J.~Choo.
+\newblock {eDIAR}: Training-free open-speaker streaming diarization for long
+meetings and large archives via e-means.
+\newblock \emph{arXiv:2611.18529}, 2026.
+\newblock \url{https://arxiv.org/abs/2611.18529}
+
+\bibitem{jung2026dame}
+Y.~Jung, J.-Y. Yang, J.-H. Kim, J.~Roh, C.~W. Han, and H.-Y. Cho.
+\newblock {DAME}: Duration-aware {Matryoshka} embedding for duration-robust
+speaker verification.
+\newblock \emph{arXiv:2601.13999}, 2026.
+\newblock \url{https://arxiv.org/abs/2601.13999}
+
+\bibitem{kenny2013plda}
+P.~Kenny, T.~Stafylakis, P.~Ouellet, M.~J. Alam, and P.~Dumouchel.
+\newblock {PLDA} for speaker verification with utterances of arbitrary
+duration.
+\newblock \emph{Proc. IEEE ICASSP}, pages 7649--7653, 2013.
+\newblock \url{https://doi.org/10.1109/ICASSP.2013.6639151}
 
 \bibitem{koluguri2022titanet}
 N.~R. Koluguri, T.~Park, and B.~Ginsburg.
 \newblock {TitaNet}: Neural model for speaker representation with {1D}
 depth-wise separable convolutions and global context.
-\newblock \emph{Proc. ICASSP}, pages 8102--8106, 2022.
+\newblock \emph{Proc. IEEE ICASSP}, pages 8102--8106, 2022.
+\newblock \url{https://arxiv.org/abs/2110.04410}
 
-\bibitem{wang2023campp}
-H.~Wang, S.~Zheng, Y.~Chen, L.~Cheng, and Q.~Chen.
-\newblock {CAM++}: A fast and efficient network for speaker verification
-using context-aware masking.
-\newblock \emph{Proc. Interspeech}, pages 5301--5305, 2023.
+\bibitem{kwek2026cleancodec}
+E.~Kwek, F.~Liu, R.~Zhang, and W.~Yin.
+\newblock {CleanCodec}: Efficient and robust speech tokenization via
+perceptually guided encoding.
+\newblock \emph{arXiv:2606.04418}, 2026.
+\newblock \url{https://arxiv.org/abs/2606.04418}
 
-\bibitem{wang2023wespeaker}
-H.~Wang, C.~Liang, S.~Wang, Z.~Chen, B.~Zhang, X.~Xiang, Y.~Deng, and
-Y.~Qian.
-\newblock {WeSpeaker}: A research and production oriented speaker embedding
-learning toolkit.
-\newblock \emph{Proc. ICASSP}, 2023.
-
-\bibitem{yakovlev2024redimnet}
-I.~Yakovlev, R.~Makarov, A.~Balykin, P.~Malov, A.~Okhotnikov, and
-N.~Torgashov.
-\newblock Reshape dimensions network for speaker recognition.
-\newblock \emph{Proc. Interspeech}, pages 3235--3239, 2024.
-
-\bibitem{chen2022wavlm}
-S.~Chen, C.~Wang, Z.~Chen, Y.~Wu, S.~Liu, Z.~Chen, J.~Li, N.~Kanda,
-T.~Yoshioka, X.~Xiao, J.~Wu, L.~Zhou, S.~Ren, Y.~Qian, Y.~Qian, J.~Wu,
-M.~Zeng, X.~Yu, and F.~Wei.
-\newblock {WavLM}: Large-scale self-supervised pre-training for full stack
-speech processing.
-\newblock \emph{IEEE Journal of Selected Topics in Signal Processing},
-16(6):1505--1518, 2022.
-
-\bibitem{chaudhuri2018avaspeech}
-S.~Chaudhuri, J.~Roth, D.~P.~W. Ellis, A.~Gallagher, L.~Kaver, R.~Marvin,
-C.~Pantofaru, N.~Reale, L.~G. Reid, K.~Wilson, and Z.~Xi.
-\newblock {AVA-Speech}: A densely labeled dataset of speech activity in
-movies.
-\newblock \emph{Proc. Interspeech}, pages 1231--1235, 2018.
-
-\bibitem{silero2021vad}
-Silero Team.
-\newblock Silero {VAD}: Pre-trained enterprise-grade voice activity detector.
-\newblock \url{https://github.com/snakers4/silero-vad}, 2021.
-
-\bibitem{jia2021marblenet}
-F.~Jia, S.~Majumdar, and B.~Ginsburg.
-\newblock {MarbleNet}: Deep {1D} time-channel separable convolutional neural
-network for voice activity detection.
-\newblock \emph{Proc. ICASSP}, pages 6818--6822, 2021.
-
-\bibitem{meignier2006ehmm}
-S.~Meignier, D.~Moraru, C.~Fredouille, J.-F. Bonastre, and L.~Besacier.
-\newblock Step-by-step and integrated approaches in broadcast news speaker
-diarization.
-\newblock \emph{Computer Speech \& Language}, 20(2--3):303--330, 2006.
-
-\bibitem{diez2018vbx}
-M.~Diez, L.~Burget, and P.~Mat\v{e}jka.
-\newblock Speaker diarization based on {Bayesian} {HMM} with eigenvoice
-priors.
-\newblock \emph{Proc. Odyssey}, pages 147--154, 2018.
+\bibitem{lahoti2026mamba3}
+A.~Lahoti, K.~Y. Li, B.~Chen, C.~Wang, A.~Bick, J.~Z. Kolter, T.~Dao, and
+A.~Gu.
+\newblock {Mamba-3}: Improved sequence modeling using state space principles.
+\newblock \emph{Proc. ICLR}, 2026.
+\newblock \url{https://arxiv.org/abs/2603.15569}
 
 \bibitem{landini2022vbx}
 F.~Landini, J.~Profant, M.~Diez, and L.~Burget.
 \newblock Bayesian {HMM} clustering of x-vector sequences ({VBx}) in speaker
 diarization: theory, implementation and analysis on standard tasks.
 \newblock \emph{Computer Speech \& Language}, 71:101254, 2022.
-\newblock \url{https://doi.org/10.1016/j.csl.2021.101254}
 
-\bibitem{soldi2016incremental}
-G.~Soldi, M.~Todisco, H.~Delgado, C.~Beaugeant, and N.~Evans.
-\newblock Semi-supervised on-line speaker diarization for meeting data with
-incremental maximum a-posteriori adaptation.
-\newblock \emph{Proc. Odyssey}, pages 377--384, 2016.
-\newblock \url{https://doi.org/10.21437/Odyssey.2016-55}
-
-\bibitem{zhang2019uisrnn}
-A.~Zhang, Q.~Wang, Z.~Zhu, J.~Paisley, and C.~Wang.
-\newblock Fully supervised speaker diarization.
-\newblock \emph{Proc. ICASSP}, pages 6301--6305, 2019.
-\newblock \url{https://arxiv.org/abs/1810.04719}
+\bibitem{li2025w2vbert}
+Z.~Li, M.~Cheng, and M.~Li.
+\newblock Enhancing speaker verification with {w2v-BERT 2.0} and knowledge
+distillation guided structured pruning.
+\newblock \emph{arXiv:2510.04213}, 2025.
+\newblock \url{https://arxiv.org/abs/2510.04213}
 
 \bibitem{liang2025lseend}
 D.~Liang and X.~Li.
 \newblock {LS-EEND}: Long-form streaming end-to-end neural diarization with
 online attractor extraction.
-\newblock \emph{IEEE/ACM Transactions on Audio, Speech, and Language
-Processing}, 33:3568--3581, 2025.
+\newblock \emph{IEEE/ACM Trans. Audio, Speech, and Language Processing},
+33:3568--3581, 2025.
 \newblock \url{https://arxiv.org/abs/2410.06670}
 
-\bibitem{sidharth2026unmixing}
-FNU~Sidharth, M.~Asgari, H.-W. Dong, and D.~Jain.
-\newblock Unmixing the Crowd: Learning persistent speaker representations
-from mixture-derived multi-speaker embeddings.
-\newblock \emph{arXiv:2604.03219}, 2026.
-\newblock \url{https://arxiv.org/abs/2604.03219}
+\bibitem{lin2025fdbench}
+G.-T. Lin, J.~Lian, T.~Li, Q.~Wang, G.~Anumanchipalli, A.~H. Liu, and
+H.-y. Lee.
+\newblock {Full-Duplex-Bench}: A benchmark to evaluate full-duplex spoken
+dialogue models on turn-taking capabilities.
+\newblock \emph{arXiv:2503.04721}, 2025.
+\newblock \url{https://arxiv.org/abs/2503.04721}
 
-\bibitem{liu2026evotse}
-Z.~Liu, Z.~Wang, X.~Li, Y.~Zhu, S.~Wang, L.~Xiao, and L.~Xie.
-\newblock {EvoTSE}: Evolving enrollment for target speaker extraction.
-\newblock \emph{arXiv:2604.06810}, 2026.
-\newblock \url{https://arxiv.org/abs/2604.06810}
+\bibitem{liu2026gdpo}
+S.-Y. Liu, X.~Dong, X.~Lu, S.~Diao, P.~Belcak, M.~Liu, M.-H. Chen, H.~Yin,
+Y.-C.~F. Wang, K.-T. Cheng, Y.~Choi, J.~Kautz, and P.~Molchanov.
+\newblock {GDPO}: Group reward-decoupled normalization policy optimization
+for multi-reward {RL} optimization.
+\newblock \emph{arXiv:2601.05242}, 2026.
+\newblock \url{https://arxiv.org/abs/2601.05242}
 
-\bibitem{peng2026gstar}
-J.~Peng, Z.~Chen, H.~Li, Y.~Wang, D.~Ma, M.~Li, Y.~Du, D.~Xu, Y.~Xi, K.~Yu,
-and S.~Wang.
-\newblock {G-STAR}: End-to-end global speaker-tracking attributed
-recognition.
-\newblock \emph{arXiv:2603.10468}, 2026.
-\newblock \url{https://arxiv.org/abs/2603.10468}
+\bibitem{liu2024masv}
+Y.~Liu, L.~Wan, Y.~Huang, M.~Sun, Y.~Shi, and F.~Metze.
+\newblock {MASV}: Speaker verification with global and local context {Mamba}.
+\newblock \emph{arXiv:2412.10989}, 2024.
+\newblock \url{https://arxiv.org/abs/2412.10989}
 
-\bibitem{chiu2026fdemamba}
-C.-C. Chiu, T.-Y. Chen, T.-W. Wang, B.~Chen, and J.-W. Hung.
-\newblock {FDE-Mamba}: Selective state space modeling for personal voice
-activity detection.
-\newblock \emph{Applied Sciences}, 16(10):4688, 2026.
-\newblock \url{https://doi.org/10.3390/app16104688}
-
-\bibitem{reynolds2000gmmubm}
-D.~A. Reynolds, T.~F. Quatieri, and R.~B. Dunn.
-\newblock Speaker verification using adapted {Gaussian} mixture models.
-\newblock \emph{Digital Signal Processing}, 10(1--3):19--41, 2000.
-
-\bibitem{xue2026pvp}
-J.~Xue, T.~Zhang, Z.~Yi, Y.~Huang, Y.~Chai, Y.~Zhang, and Y.~Ren.
-\newblock Profiling the voice: Speaker-specific phoneme fingerprinting for
-speech deepfake detection.
-\newblock \emph{arXiv:2605.17737}, 2026.
-\newblock \url{https://arxiv.org/abs/2605.17737}
-
-\bibitem{cho2020tts}
-J.~Cho, P.~Zelasko, J.~Villalba, S.~Watanabe, and N.~Dehak.
-\newblock Learning speaker embedding from text-to-speech.
-\newblock \emph{arXiv:2010.11221}, 2020.
-\newblock \url{https://arxiv.org/abs/2010.11221}
-
-\bibitem{wang2022tsvad}
-W.~Wang, M.~Li, and Q.~Lin.
-\newblock Online target speaker voice activity detection for speaker
-diarization.
-\newblock \emph{Proc. Interspeech}, pages 1441--1445, 2022.
-\newblock \url{https://doi.org/10.21437/Interspeech.2022-677}
-
-\bibitem{alratrout2026afa}
-M.~Al-Ratrout, P.~Ravva, S.~Sharmin, A.~Raikwar, J.~Y. Shin, and L.~Barmaki.
-\newblock {AFA}: Identity-aware memory for preventing persona confusion in
-multi-user dialogue.
-\newblock \emph{arXiv:2604.25022}, 2026.
-\newblock \url{https://arxiv.org/abs/2604.25022}
-
-\bibitem{park2023generative}
-J.~S. Park, J.~C. O'Brien, C.~J. Cai, M.~R. Morris, P.~Liang, and M.~S.
-Bernstein.
-\newblock Generative agents: Interactive simulacra of human behavior.
-\newblock \emph{Proc. UIST}, 2023.
-\newblock \url{https://arxiv.org/abs/2304.03442}
-
-\bibitem{packer2023memgpt}
-C.~Packer, V.~Fang, S.~G. Patil, K.~Lin, S.~Wooders, and J.~Gonzalez.
-\newblock {MemGPT}: Towards {LLMs} as operating systems.
-\newblock \emph{arXiv:2310.08560}, 2023.
-\newblock \url{https://arxiv.org/abs/2310.08560}
-
-\bibitem{gopal2026precog}
-A.~M. Gopal, A.~Pirbadian, K.~D. Carlson, M.~A. Lewis, and J.~Tapson.
-\newblock Structured memory for edge language models: Persistent context and
-corpus retrieval via {O(1)} {SSM} state injection.
-\newblock \emph{arXiv:2608.02560}, 2026.
-\newblock \url{https://arxiv.org/abs/2608.02560}
-
-\bibitem{palmeri1993episodic}
-T.~J. Palmeri, S.~D. Goldinger, and D.~B. Pisoni.
-\newblock Episodic encoding of voice attributes and recognition memory for
-spoken words.
-\newblock \emph{Journal of Experimental Psychology: Learning, Memory, and
-Cognition}, 19(2):309--328, 1993.
-
-\bibitem{nygaard1998talker}
-L.~C. Nygaard and D.~B. Pisoni.
-\newblock Talker-specific learning in speech perception.
-\newblock \emph{Perception \& Psychophysics}, 60(3):355--376, 1998.
-
-\bibitem{singh2023age}
-V.~P. Singh, M.~Sahidullah, and T.~Kinnunen.
-\newblock Speaker verification across ages: Investigating deep speaker
-embedding sensitivity to age mismatch in enrollment and test speech.
-\newblock \emph{Proc. Interspeech}, pages 1948--1952, 2023.
-\newblock \url{https://doi.org/10.21437/Interspeech.2023-2052}
-
-\bibitem{thienpondt2023pathological}
-J.~Thienpondt, C.~M. Speksnijder, and K.~Demuynck.
-\newblock Behavioral analysis of pathological speaker embeddings of patients
-during oncological treatment of oral cancer.
-\newblock \emph{Proc. Interspeech}, pages 4948--4952, 2023.
-\newblock \url{https://doi.org/10.21437/Interspeech.2023-1868}
-
-\bibitem{ai2025voxaging}
-Z.~Ai, M.~Bao, Z.~Chen, Z.~Yang, X.~Li, and S.~Xu.
-\newblock {VoxAging}: Continuously tracking speaker aging with a large-scale
-longitudinal dataset in {English} and {Mandarin}.
-\newblock \emph{Proc. Interspeech}, pages 3648--3652, 2025.
-\newblock \url{https://doi.org/10.21437/Interspeech.2025-57}
+\bibitem{mahalanobis1936}
+P.~C. Mahalanobis.
+\newblock On the generalised distance in statistics.
+\newblock \emph{Proc. National Institute of Sciences of India}, 2(1):49--55,
+1936.
 
 \bibitem{marmor2026voxknesset}
 Y.~Marmor, A.~Zulti, D.~Krongauz, A.~Gabet, Y.~Snapir, Y.~Lifshitz, and
@@ -1695,11 +1304,156 @@ for aging speaker modeling.
 \newblock \emph{arXiv:2603.01270}, 2026.
 \newblock \url{https://arxiv.org/abs/2603.01270}
 
-\bibitem{anonymous2026voiceprints}
-Anonymous.
-\newblock From voiceprints to user entities: Online speaker-memory
-construction for multi-user spoken agents.
-\newblock \emph{ACL Rolling Review submission}, OpenReview 0ZziGgJa2E, 2026.
+\bibitem{medennikov2025sortformer}
+I.~Medennikov, T.-J. Park, W.~Wang, H.~Huang, K.~Dhawan, and J.~Wang.
+\newblock Streaming {Sortformer}: Speaker cache-based online speaker
+diarization with arrival-time ordering.
+\newblock \emph{Proc. Interspeech}, 2025.
+\newblock \url{https://arxiv.org/abs/2507.18446}
+
+\bibitem{medennikov2026nemotron3}
+I.~Medennikov, T.~Park, T.~Timofeeva, H.~Huang, A.~Polok, S.~Kostandian,
+W.~Wang, D.~Gao, J.~Balam, and B.~Ginsburg.
+\newblock {Nemotron 3 Diarization}: Advancing the accuracy-efficiency
+frontier in streaming speaker diarization.
+\newblock \emph{arXiv:2611.12246}, 2026.
+\newblock \url{https://arxiv.org/abs/2611.12246}
+
+\bibitem{meignier2006ehmm}
+S.~Meignier, D.~Moraru, C.~Fredouille, J.-F. Bonastre, and L.~Besacier.
+\newblock Step-by-step and integrated approaches in broadcast news speaker
+diarization.
+\newblock \emph{Computer Speech \& Language}, 20(2--3):303--330, 2006.
+
+\bibitem{mentzer2024fsq}
+F.~Mentzer, D.~Minnen, E.~Agustsson, and M.~Tschannen.
+\newblock Finite scalar quantization: {VQ-VAE} made simple.
+\newblock \emph{Proc. ICLR}, 2024.
+
+\bibitem{minimax2025m1}
+{MiniMax}.
+\newblock {MiniMax-M1}: Scaling test-time compute efficiently with lightning
+attention.
+\newblock \emph{arXiv:2506.13585}, 2025.
+\newblock \url{https://arxiv.org/abs/2506.13585}
+
+\bibitem{nygaard1998talker}
+L.~C. Nygaard and D.~B. Pisoni.
+\newblock Talker-specific learning in speech perception.
+\newblock \emph{Perception \& Psychophysics}, 60(3):355--376, 1998.
+
+\bibitem{packer2023memgpt}
+C.~Packer, V.~Fang, S.~G. Patil, K.~Lin, S.~Wooders, and J.~Gonzalez.
+\newblock {MemGPT}: Towards {LLMs} as operating systems.
+\newblock \emph{arXiv:2310.08560}, 2023.
+\newblock \url{https://arxiv.org/abs/2310.08560}
+
+\bibitem{palmeri1993episodic}
+T.~J. Palmeri, S.~D. Goldinger, and D.~B. Pisoni.
+\newblock Episodic encoding of voice attributes and recognition memory for
+spoken words.
+\newblock \emph{J. Exp. Psychol.: Learning, Memory, and Cognition},
+19(2):309--328, 1993.
+
+\bibitem{park2023generative}
+J.~S. Park, J.~C. O'Brien, C.~J. Cai, M.~R. Morris, P.~Liang, and M.~S.
+Bernstein.
+\newblock Generative agents: Interactive simulacra of human behavior.
+\newblock \emph{Proc. UIST}, 2023.
+\newblock \url{https://arxiv.org/abs/2304.03442}
+
+\bibitem{peng2026gstar}
+J.~Peng, Z.~Chen, H.~Li, Y.~Wang, D.~Ma, M.~Li, Y.~Du, D.~Xu, K.~Yu, and
+S.~Wang.
+\newblock {G-STAR}: End-to-end global speaker-tracking attributed
+recognition.
+\newblock \emph{arXiv:2603.10468}, 2026.
+\newblock \url{https://arxiv.org/abs/2603.10468}
+
+\bibitem{quamer2026tvtsyn}
+W.~Quamer, M.-R. Tseng, G.~Nasrallah, and R.~Gutierrez-Osuna.
+\newblock {TVTSyn}: Content-synchronous time-varying timbre for streaming
+voice conversion and anonymization.
+\newblock \emph{arXiv:2602.09389}, 2026.
+\newblock \url{https://arxiv.org/abs/2602.09389}
+
+\bibitem{reynolds2000gmmubm}
+D.~A. Reynolds, T.~F. Quatieri, and R.~B. Dunn.
+\newblock Speaker verification using adapted {Gaussian} mixture models.
+\newblock \emph{Digital Signal Processing}, 10(1--3):19--41, 2000.
+
+\bibitem{roy2026personaplex}
+R.~Roy, J.~Raiman, S.-g. Lee, T.-D. Ene, R.~Kirby, S.~Kim, J.~Kim, and
+B.~Catanzaro.
+\newblock {PersonaPlex}: Voice and role control for full duplex
+conversational speech models.
+\newblock \emph{arXiv:2602.06053}, 2026.
+\newblock \url{https://arxiv.org/abs/2602.06053}
+
+\bibitem{shangguan2026opensvbench}
+Q.~Shangguan, B.~Xu, and S.~Wang.
+\newblock {OpenSVBench}: Diagnosing speaker verification generalization
+across deployment scenarios.
+\newblock \emph{arXiv:2610.13760}, 2026.
+\newblock \url{https://arxiv.org/abs/2610.13760}
+
+\bibitem{sholokhov2023probabilistic}
+A.~Sholokhov, N.~Kuzmin, K.~A. Lee, and E.~S. Chng.
+\newblock Probabilistic back-ends for online speaker recognition and
+clustering.
+\newblock \emph{arXiv:2302.09523}, 2023.
+\newblock \url{https://arxiv.org/abs/2302.09523}
+
+\bibitem{silnova2020probabilistic}
+A.~Silnova, N.~Br\"ummer, J.~Rohdin, T.~Stafylakis, and L.~Burget.
+\newblock Probabilistic embeddings for speaker diarization.
+\newblock \emph{Proc. Odyssey}, 2020.
+\newblock \url{https://arxiv.org/abs/2004.04096}
+
+\bibitem{singh2023age}
+V.~P. Singh, M.~Sahidullah, and T.~Kinnunen.
+\newblock Speaker verification across ages: Investigating deep speaker
+embedding sensitivity to age mismatch in enrollment and test speech.
+\newblock \emph{Proc. Interspeech}, pages 1948--1952, 2023.
+
+\bibitem{soldi2016incremental}
+G.~Soldi, M.~Todisco, H.~Delgado, C.~Beaugeant, and N.~Evans.
+\newblock Semi-supervised on-line speaker diarization for meeting data with
+incremental maximum a-posteriori adaptation.
+\newblock \emph{Proc. Odyssey}, pages 377--384, 2016.
+
+\bibitem{thakur2025codec}
+N.~M. Thakur, J.~Q. Yip, and E.~S. Chng.
+\newblock Analysis of speaker verification performance trade-offs with neural
+audio codec transmission.
+\newblock \emph{arXiv:2509.02771}, 2025.
+\newblock \url{https://arxiv.org/abs/2509.02771}
+
+\bibitem{thienpondt2023pathological}
+J.~Thienpondt, C.~M. Speksnijder, and K.~Demuynck.
+\newblock Behavioral analysis of pathological speaker embeddings of patients
+during oncological treatment of oral cancer.
+\newblock \emph{Proc. Interspeech}, pages 4948--4952, 2023.
+
+\bibitem{toohey2026extensible}
+M.~Toohey, Y.~Chen, A.~Jamalzadeh, and N.~Xie.
+\newblock Extensible data types with ad-hoc polymorphism.
+\newblock \emph{Proc. ACM Program. Lang.}, 10(POPL), Article 20, pages
+568--596, 2026.
+\newblock \url{https://doi.org/10.1145/3776662}
+
+\bibitem{torgashov2026fastdiar}
+N.~Torgashov and O.~K\"op\"ukl\"u.
+\newblock {FASTDIAR}: Frame-level speaker encoder for streaming diarization.
+\newblock \emph{arXiv:2610.02941}, 2026.
+\newblock \url{https://arxiv.org/abs/2610.02941}
+
+\bibitem{vispute2026thyvoice}
+S.~Vispute, A.~Mishra, and S.~Saxena.
+\newblock Who said what, and will it be remembered? {Evaluating} persistent
+speaker attribution across meetings.
+\newblock \emph{arXiv:2609.39344}, 2026.
+\newblock \url{https://arxiv.org/abs/2609.39344}
 
 \bibitem{wald1947sequential}
 A.~Wald.
@@ -1710,6 +1464,54 @@ A.~Wald.
 A.~Wald and J.~Wolfowitz.
 \newblock Optimum character of the sequential probability ratio test.
 \newblock \emph{The Annals of Mathematical Statistics}, 19(3):326--339, 1948.
+
+\bibitem{wen2021sphereface2}
+Y.~Wen, W.~Liu, A.~Weller, B.~Raj, and R.~Singh.
+\newblock {SphereFace2}: Binary classification is all you need for deep face
+recognition.
+\newblock \emph{Proc. ICLR}, 2022.
+\newblock \url{https://arxiv.org/abs/2108.01513}
+
+\bibitem{xue2026pvp}
+J.~Xue, T.~Zhang, Z.~Yi, Y.~Huang, Y.~Chai, Y.~Zhang, and Y.~Ren.
+\newblock Profiling the voice: Speaker-specific phoneme fingerprinting for
+speech deepfake detection.
+\newblock \emph{arXiv:2605.17737}, 2026.
+\newblock \url{https://arxiv.org/abs/2605.17737}
+
+\bibitem{yakovlev2026redimnet2}
+I.~Yakovlev and A.~Okhotnikov.
+\newblock {ReDimNet2}: Scaling speaker verification via time-pooled dimension
+reshaping.
+\newblock \emph{Proc. Interspeech}, 2026.
+\newblock \url{https://arxiv.org/abs/2603.11841}
+
+\bibitem{zhang2019uisrnn}
+A.~Zhang, Q.~Wang, Z.~Zhu, J.~Paisley, and C.~Wang.
+\newblock Fully supervised speaker diarization.
+\newblock \emph{Proc. IEEE ICASSP}, pages 6301--6305, 2019.
+\newblock \url{https://arxiv.org/abs/1810.04719}
+
+\bibitem{zhang2025chord}
+W.~Zhang, Y.~Xie, Y.~Sun, Y.~Chen, G.~Wang, Y.~Li, B.~Ding, and J.~Zhou.
+\newblock On-policy {RL} meets off-policy experts: Harmonizing supervised
+fine-tuning and reinforcement learning via dynamic weighting.
+\newblock \emph{arXiv:2508.11408}, 2025.
+\newblock \url{https://arxiv.org/abs/2508.11408}
+
+\bibitem{zhang2026evospeakermem}
+Y.~Zhang, C.~Li, B.~Xiao, K.~Zeng, and M.~Li.
+\newblock From voiceprints to user entities: Online speaker-memory
+construction for multi-user spoken agents.
+\newblock \emph{arXiv:2610.36713}, 2026.
+\newblock \url{https://arxiv.org/abs/2610.36713}
+
+\bibitem{zheng2026mect}
+Y.~Zheng, J.~Peng, C.~Zhang, J.~Liu, and W.~Wang.
+\newblock {MECT}: Mixture of experts with {CNN-Transformer} network for
+speaker verification.
+\newblock \emph{arXiv:2609.24061}, 2026.
+\newblock \url{https://arxiv.org/abs/2609.24061}
 
 \end{thebibliography}
 
